@@ -5,6 +5,7 @@ import com.example.model.CdiMode
 import com.example.model.ComponentType
 import com.example.model.HarnessDocument
 import com.example.model.IgnitionKeyState
+import com.example.model.LightTechnology
 import com.example.model.PlacedComponent
 import com.example.model.SignalSwitchState
 import com.example.model.WireColor
@@ -133,7 +134,7 @@ object HarnessPresets {
       PlacedComponent("beam_sw", ComponentType.HEADLIGHT_SWITCH, "Beam Switch", 880f, 120f, beamSwitchState = BeamSwitchState.HIGH),
       PlacedComponent("headlight", ComponentType.HEADLIGHT, "Round Halo Headlight", 1100f, 120f),
       PlacedComponent("brake_sw", ComponentType.BRAKE_SWITCH, "Brake Switch", 880f, 300f),
-      PlacedComponent("taillight", ComponentType.TAILLIGHT, "LED Strip Tail", 1100f, 300f),
+      PlacedComponent("taillight", ComponentType.TAILLIGHT, "LED Strip Tail", 1100f, 300f, lightTech = LightTechnology.LED),
       PlacedComponent("gnd_a", ComponentType.GROUND_BUS, "Engine GND", 260f, 490f),
       PlacedComponent("gnd_b", ComponentType.GROUND_BUS, "Chassis GND", 960f, 490f),
     )

@@ -10,6 +10,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -25,6 +26,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import com.example.model.ComponentPinCatalog
+import com.example.model.GearShiftPress
 import com.example.model.HarnessDocument
 import com.example.model.WireColor
 import com.example.sim.SignalKind
@@ -46,6 +48,7 @@ import kotlin.math.hypot
 fun SchematicCanvas(
   document: HarnessDocument,
   snapshot: SimulationSnapshot,
+  animTimeProvider: () -> Float,
   editorMode: EditorMode,
   selectedComponentId: String?,
   selectedWireId: String?,
@@ -57,12 +60,20 @@ fun SchematicCanvas(
   onSelectWire: (String?) -> Unit,
   onToggleComponentAction: (String) -> Unit,
   onPushButtonPress: (String, Boolean) -> Unit,
+  onTriggerGearSwitch: (String, GearShiftPress) -> Unit = { _, _ -> },
   onMoveComponent: (String, Float, Float, Boolean) -> Unit,
   onAddWire: (String, String, String, String) -> Unit,
   modifier: Modifier = Modifier,
 ) {
   val density = LocalDensity.current
-  val animTimeSec = snapshot.simTimeSec
+  val wirePath = remember { Path() }
+  val previewPath = remember { Path() }
+  val stripeDashEffect = remember(zoomScale) {
+    PathEffect.dashPathEffect(floatArrayOf(10f * zoomScale, 12f * zoomScale))
+  }
+  val previewDashEffect = remember {
+    PathEffect.dashPathEffect(floatArrayOf(14f, 8f))
+  }
 
   var wireDrag by remember { mutableStateOf<WireDragState?>(null) }
   var tapWireSource by remember { mutableStateOf<Pair<String, String>?>(null) }
@@ -107,6 +118,9 @@ fun SchematicCanvas(
     return bestId
   }
 
+  val latestPan by rememberUpdatedState(panOffset)
+  val latestZoom by rememberUpdatedState(zoomScale)
+
   Box(
     modifier = modifier
       .fillMaxSize()
@@ -128,9 +142,11 @@ fun SchematicCanvas(
       }
       .pointerInput(Unit) {
         detectTransformGestures { centroid, pan, zoom, _ ->
-          val newZoom = (zoomScale * zoom).coerceIn(0.38f, 2.0f)
-          val zoomFactor = newZoom / zoomScale
-          val newPan = (panOffset - centroid) * zoomFactor + centroid + pan
+          val curZoom = latestZoom
+          val curPan = latestPan
+          val newZoom = (curZoom * zoom).coerceIn(0.25f, 2.50f)
+          val zoomFactor = newZoom / curZoom
+          val newPan = (curPan - centroid) * zoomFactor + centroid + pan
           onPanZoomChange(newPan, newZoom)
         }
       }
@@ -163,22 +179,26 @@ fun SchematicCanvas(
         my += majorStep
       }
 
+      val hasActiveBeads = snapshot.wireStates.values.any { it.energized && it.currentAmps > 0.05f }
+      val animTimeSec = if (hasActiveBeads) animTimeProvider() else 0f
+
       for (w in document.wires) {
         val fc = compMap[w.fromComponentId] ?: continue
         val tc = compMap[w.toComponentId] ?: continue
         val (wx1, wy1) = ComponentPinCatalog.pinOffset(fc, w.fromPinId)
         val (wx2, wy2) = ComponentPinCatalog.pinOffset(tc, w.toPinId)
 
-        val p1 = Offset(panOffset.x + wx1 * pxPerDp, panOffset.y + wy1 * pxPerDp)
-        val p2 = Offset(panOffset.x + wx2 * pxPerDp, panOffset.y + wy2 * pxPerDp)
-        val midX = (p1.x + p2.x) / 2f
+        val p1x = panOffset.x + wx1 * pxPerDp
+        val p1y = panOffset.y + wy1 * pxPerDp
+        val p2x = panOffset.x + wx2 * pxPerDp
+        val p2y = panOffset.y + wy2 * pxPerDp
+        val midX = (p1x + p2x) / 2f
 
-        val wirePath = Path().apply {
-          moveTo(p1.x, p1.y)
-          lineTo(midX, p1.y)
-          lineTo(midX, p2.y)
-          lineTo(p2.x, p2.y)
-        }
+        wirePath.reset()
+        wirePath.moveTo(p1x, p1y)
+        wirePath.lineTo(midX, p1y)
+        wirePath.lineTo(midX, p2y)
+        wirePath.lineTo(p2x, p2y)
 
         val wState = snapshot.wireStates[w.id]
         val isSel = w.id == selectedWireId
@@ -221,7 +241,7 @@ fun SchematicCanvas(
             color = Color(stripe),
             style = Stroke(
               width = 1.8f * zoomScale,
-              pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f * zoomScale, 12f * zoomScale)),
+              pathEffect = stripeDashEffect,
             ),
           )
         }
@@ -231,12 +251,31 @@ fun SchematicCanvas(
           val rawPhase = (animTimeSec * speed) % 1f
           val phase = if (wState.flowReversed) 1f - rawPhase else rawPhase
 
-          val pts = listOf(p1, Offset(midX, p1.y), Offset(midX, p2.y), p2)
-          for (bead in 0 until 3) {
-            val t = (phase + bead / 3f) % 1f
-            val dotPos = samplePolyline(pts, t)
-            drawCircle(color = Color.White, radius = 3.4f * zoomScale, center = dotPos)
-            drawCircle(color = glowColor, radius = 5.4f * zoomScale, center = dotPos, alpha = 0.55f)
+          val seg1 = kotlin.math.abs(midX - p1x)
+          val seg2 = kotlin.math.abs(p2y - p1y)
+          val seg3 = kotlin.math.abs(p2x - midX)
+          val totalLen = seg1 + seg2 + seg3
+          if (totalLen > 0.001f) {
+            for (bead in 0 until 3) {
+              val t = (phase + bead / 3f) % 1f
+              val target = t * totalLen
+              val dotPos = when {
+                target <= seg1 -> {
+                  val frac = if (seg1 > 0.001f) target / seg1 else 0f
+                  Offset(p1x + (midX - p1x) * frac, p1y)
+                }
+                target <= seg1 + seg2 -> {
+                  val frac = if (seg2 > 0.001f) (target - seg1) / seg2 else 0f
+                  Offset(midX, p1y + (p2y - p1y) * frac)
+                }
+                else -> {
+                  val frac = if (seg3 > 0.001f) (target - seg1 - seg2) / seg3 else 0f
+                  Offset(midX + (p2x - midX) * frac, p2y)
+                }
+              }
+              drawCircle(color = Color.White, radius = 3.4f * zoomScale, center = dotPos)
+              drawCircle(color = glowColor, radius = 5.4f * zoomScale, center = dotPos, alpha = 0.55f)
+            }
           }
         }
       }
@@ -252,12 +291,11 @@ fun SchematicCanvas(
           Offset(panOffset.x + drag.currentWorldX * pxPerDp, panOffset.y + drag.currentWorldY * pxPerDp)
         }
         val midX = (p1.x + p2.x) / 2f
-        val previewPath = Path().apply {
-          moveTo(p1.x, p1.y)
-          lineTo(midX, p1.y)
-          lineTo(midX, p2.y)
-          lineTo(p2.x, p2.y)
-        }
+        previewPath.reset()
+        previewPath.moveTo(p1.x, p1.y)
+        previewPath.lineTo(midX, p1.y)
+        previewPath.lineTo(midX, p2.y)
+        previewPath.lineTo(p2.x, p2.y)
         val dragColor = activeWireColorChoice?.let { Color(it.hex) } ?: SparkAmberGlow
         drawPath(
           path = previewPath,
@@ -266,7 +304,7 @@ fun SchematicCanvas(
             width = 3.5f * zoomScale,
             cap = StrokeCap.Round,
             join = StrokeJoin.Round,
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(14f, 8f)),
+            pathEffect = previewDashEffect,
           ),
         )
       }
@@ -290,13 +328,14 @@ fun SchematicCanvas(
           pinStates = snapshot.pinStates,
           isSelected = comp.id == selectedComponentId,
           editorMode = editorMode,
-          animTimeSec = animTimeSec,
+          animTimeProvider = animTimeProvider,
           engineRpm = snapshot.engineRpm,
           hoveredPinTarget = wireDrag?.hoveredTarget,
           tapWireSourcePin = tapWireSource,
           onSelect = { onSelectComponent(comp.id) },
           onToggleAction = { onToggleComponentAction(comp.id) },
           onPushButtonPress = { pressed -> onPushButtonPress(comp.id, pressed) },
+          onGearShiftPress = { dir -> onTriggerGearSwitch(comp.id, dir) },
           onMoveDrag = { dx, dy, end -> onMoveComponent(comp.id, dx, dy, end) },
           onPinDragStart = { pinId, sx, sy ->
             tapWireSource = null
@@ -346,30 +385,6 @@ fun SchematicCanvas(
       }
     }
   }
-}
-
-private fun samplePolyline(pts: List<Offset>, t: Float): Offset {
-  var totalLen = 0f
-  val segLens = FloatArray(pts.size - 1)
-  for (i in 0 until pts.size - 1) {
-    val l = hypot(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y)
-    segLens[i] = l
-    totalLen += l
-  }
-  if (totalLen <= 0.001f) return pts.first()
-  var target = t * totalLen
-  for (i in segLens.indices) {
-    val l = segLens[i]
-    if (target <= l || i == segLens.lastIndex) {
-      val frac = if (l > 0.001f) (target / l).coerceIn(0f, 1f) else 0f
-      return Offset(
-        pts[i].x + (pts[i + 1].x - pts[i].x) * frac,
-        pts[i].y + (pts[i + 1].y - pts[i].y) * frac,
-      )
-    }
-    target -= l
-  }
-  return pts.last()
 }
 
 private fun distPointToSegment(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -69,13 +70,24 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import com.example.model.BeamSwitchState
+import com.example.model.CdiMode
 import com.example.model.ComponentType
+import com.example.model.FlasherType
+import com.example.model.GearShiftPress
+import com.example.model.GearboxMaxMode
 import com.example.model.HarnessDocument
 import com.example.model.IgnitionKeyState
+import com.example.model.LightTechnology
+import com.example.model.LightWattageCatalog
+import com.example.model.MultimeterMode
+import com.example.model.RegulatorType
 import com.example.model.SignalSwitchState
 import com.example.model.WireColor
 import com.example.sim.DiagnosticSeverity
+import com.example.sim.SignalKind
 import com.example.sim.SimulationSnapshot
 import com.example.ui.theme.BlueprintBorder
 import com.example.ui.theme.BlueprintSurface
@@ -89,11 +101,15 @@ import com.example.ui.theme.SparkAmberGlow
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VoltCyan
+import kotlin.math.PI
+import kotlin.math.sin
 
 @Composable
 fun OscilloscopeAndControlsDock(
   document: HarnessDocument,
   snapshot: SimulationSnapshot,
+  animTimeProvider: () -> Float,
+  displayRefreshHz: Float,
   selectedComponentId: String?,
   selectedWireId: String?,
   throttleRpm: Float,
@@ -109,6 +125,16 @@ fun OscilloscopeAndControlsDock(
   onPushButtonPress: (String, Boolean) -> Unit,
   onTogglePushButtonLatchMode: (String) -> Unit,
   onSetFuseRating: (String, Int) -> Unit,
+  onSetCdiMode: (String, CdiMode) -> Unit,
+  onSetRegulatorType: (String, RegulatorType) -> Unit,
+  onSetLightTech: (String, LightTechnology) -> Unit,
+  onSetLightWattage: (String, Int) -> Unit,
+  onSetFlasherType: (String, FlasherType) -> Unit,
+  onSetTimerDelay: (String, Float) -> Unit,
+  onSetGearboxMaxMode: (String, GearboxMaxMode) -> Unit,
+  onShiftGearboxManual: (String, Int) -> Unit,
+  onTriggerGearSwitch: (String, GearShiftPress) -> Unit,
+  onSetMultimeterMode: (String, MultimeterMode) -> Unit,
   onRenameComponent: (String, String) -> Unit,
   onThrottleChange: (Float) -> Unit,
   onSetWireColor: (WireColor) -> Unit,
@@ -117,6 +143,7 @@ fun OscilloscopeAndControlsDock(
   var controlsExpanded by remember { mutableStateOf(true) }
   var showDiagnostics by remember { mutableStateOf(false) }
   var showRenameDialog by remember { mutableStateOf(false) }
+  var showWattageDialog by remember { mutableStateOf(false) }
 
   val selectedComp = document.components.firstOrNull { it.id == selectedComponentId }
   val selectedWire = document.wires.firstOrNull { it.id == selectedWireId }
@@ -130,6 +157,8 @@ fun OscilloscopeAndControlsDock(
   val hasBrake = document.components.any { it.type == ComponentType.BRAKE_SWITCH }
   val pushButtons = document.components.filter { it.type == ComponentType.PUSH_BUTTON }
   val toggleSwitches = document.components.filter { it.type == ComponentType.TOGGLE_SWITCH }
+  val gearUpDownSwitches = document.components.filter { it.type == ComponentType.GEAR_UP_DOWN_SWITCH }
+  val gearboxes = document.components.filter { it.type == ComponentType.TRANSMISSION_GEARBOX }
 
   val keyIsOn = document.components.any {
     it.type == ComponentType.IGNITION_SWITCH && it.keyState == IgnitionKeyState.ON
@@ -188,7 +217,7 @@ fun OscilloscopeAndControlsDock(
                   val isCurrent = wc == selectedWire.wireColor
                   Box(
                     modifier = Modifier
-                      .size(26.dp)
+                      .size(28.dp)
                       .clip(CircleShape)
                       .background(Color(wc.hex))
                       .border(
@@ -197,7 +226,17 @@ fun OscilloscopeAndControlsDock(
                         shape = CircleShape,
                       )
                       .clickable { onSetWireColor(wc) }
-                  )
+                  ) {
+                    wc.stripeHex?.let { stripe ->
+                      Box(
+                        modifier = Modifier
+                          .align(Alignment.Center)
+                          .fillMaxWidth()
+                          .height(5.dp)
+                          .background(Color(stripe))
+                      )
+                    }
+                  }
                 }
               }
             } else if (selectedComp != null) {
@@ -233,15 +272,7 @@ fun OscilloscopeAndControlsDock(
                     modifier = Modifier.size(18.dp),
                   )
                 }
-                if (selectedComp.type == ComponentType.CDI_UNIT) {
-                  ActionChipButton(
-                    icon = Icons.Rounded.SwapHoriz,
-                    label = selectedComp.cdiMode.label,
-                    active = true,
-                    accent = VoltCyan,
-                    onClick = { onToggleComponentAction(selectedComp.id) },
-                  )
-                } else if (selectedComp.type == ComponentType.PUSH_BUTTON) {
+                if (selectedComp.type == ComponentType.PUSH_BUTTON) {
                   ActionChipButton(
                     icon = Icons.Rounded.RadioButtonChecked,
                     label = if (selectedComp.buttonLatching) "Latching" else "Momentary",
@@ -280,34 +311,241 @@ fun OscilloscopeAndControlsDock(
             }
           }
 
-          // Fuse Amp Rating Selector Row when a Fuse is selected
-          if (selectedComp?.type == ComponentType.MAIN_FUSE) {
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              Text("RATING:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-              listOf(5, 10, 15, 20, 30).forEach { amps ->
-                val isSelected = selectedComp.fuseRatingAmps == amps
-                Box(
-                  modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (isSelected) SparkAmber.copy(alpha = 0.24f) else BlueprintVoid)
-                    .border(1.dp, if (isSelected) SparkAmber else BlueprintBorder, RoundedCornerShape(6.dp))
-                    .clickable { onSetFuseRating(selectedComp.id, amps) }
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                ) {
-                  Text(
-                    text = "${amps}A",
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                    color = if (isSelected) SparkAmberGlow else TextSecondary,
+          // Contextual Configuration Rows (Fuse rating, CDI type, Regulator type, Light LED/Bulb, Flasher type)
+          when (selectedComp?.type) {
+            ComponentType.MAIN_FUSE -> {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text("RATING:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                listOf(5, 10, 15, 20, 30).forEach { amps ->
+                  SelectorOptionPill(
+                    label = "${amps}A",
+                    selected = selectedComp.fuseRatingAmps == amps,
+                    accent = SparkAmber,
+                    onClick = { onSetFuseRating(selectedComp.id, amps) },
                   )
                 }
               }
             }
+            ComponentType.CDI_UNIT -> {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text("CDI TYPE:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                CdiMode.entries.forEach { mode ->
+                  SelectorOptionPill(
+                    label = mode.shortLabel,
+                    selected = selectedComp.cdiMode == mode,
+                    accent = VoltCyan,
+                    onClick = { onSetCdiMode(selectedComp.id, mode) },
+                  )
+                }
+              }
+            }
+            ComponentType.REGULATOR_RECTIFIER -> {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text("REG TYPE:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                RegulatorType.entries.forEach { regType ->
+                  SelectorOptionPill(
+                    label = regType.shortLabel,
+                    selected = selectedComp.regulatorType == regType,
+                    accent = GroundEmerald,
+                    onClick = { onSetRegulatorType(selectedComp.id, regType) },
+                  )
+                }
+              }
+            }
+            ComponentType.FLASHER_RELAY -> {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text("FLASHER:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                FlasherType.entries.forEach { ft ->
+                  SelectorOptionPill(
+                    label = ft.label,
+                    selected = selectedComp.flasherType == ft,
+                    accent = SparkAmber,
+                    onClick = { onSetFlasherType(selectedComp.id, ft) },
+                  )
+                }
+              }
+            }
+            ComponentType.HEADLIGHT,
+            ComponentType.AUX_LIGHT,
+            ComponentType.TAILLIGHT,
+            ComponentType.TURN_SIGNAL_L,
+            ComponentType.TURN_SIGNAL_R -> {
+              val currentW = selectedComp.effectiveWattage()
+              val presets = LightWattageCatalog.presetWattages(selectedComp.type)
+              val isCustom = currentW !in presets
+              Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text("LIGHT TYPE:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                  LightTechnology.entries.forEach { tech ->
+                    SelectorOptionPill(
+                      label = if (tech == LightTechnology.LED) "LED (Low Draw)" else "Halogen / Bulb",
+                      selected = selectedComp.lightTech == tech,
+                      accent = if (tech == LightTechnology.LED) VoltCyan else SparkAmber,
+                      onClick = { onSetLightTech(selectedComp.id, tech) },
+                    )
+                  }
+                }
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text("WATTAGE:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                  presets.forEach { w ->
+                    SelectorOptionPill(
+                      label = "${w}W",
+                      selected = currentW == w,
+                      accent = SparkAmber,
+                      onClick = { onSetLightWattage(selectedComp.id, w) },
+                    )
+                  }
+                  SelectorOptionPill(
+                    label = if (isCustom) "${currentW}W (Custom)" else "Custom W...",
+                    selected = isCustom,
+                    accent = VoltCyan,
+                    onClick = { showWattageDialog = true },
+                  )
+                }
+              }
+            }
+            ComponentType.NE555_DELAY_ON, ComponentType.NE555_DELAY_OFF -> {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text("DELAY:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                listOf(1f, 2f, 3f, 5f, 10f, 15f).forEach { sec ->
+                  SelectorOptionPill(
+                    label = "${sec.toInt()}s",
+                    selected = kotlin.math.abs(selectedComp.timerDelaySec - sec) < 0.2f,
+                    accent = SparkAmber,
+                    onClick = { onSetTimerDelay(selectedComp.id, sec) },
+                  )
+                }
+              }
+            }
+            ComponentType.TRANSMISSION_GEARBOX -> {
+              Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text("GEARS:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                  GearboxMaxMode.entries.forEach { mode ->
+                    SelectorOptionPill(
+                      label = mode.label,
+                      selected = selectedComp.gearboxMaxMode == mode,
+                      accent = VoltCyan,
+                      onClick = { onSetGearboxMaxMode(selectedComp.id, mode) },
+                    )
+                  }
+                }
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text("SHIFT:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                  SelectorOptionPill(
+                    label = "▼ Down (-1)",
+                    selected = false,
+                    accent = VoltCyan,
+                    onClick = { onShiftGearboxManual(selectedComp.id, -1) },
+                  )
+                  SelectorOptionPill(
+                    label = "Gear: ${if (selectedComp.currentGear == 0) "N" else selectedComp.currentGear}",
+                    selected = true,
+                    accent = GroundEmerald,
+                    onClick = {},
+                  )
+                  SelectorOptionPill(
+                    label = "▲ Up (+1)",
+                    selected = false,
+                    accent = GroundEmerald,
+                    onClick = { onShiftGearboxManual(selectedComp.id, +1) },
+                  )
+                }
+              }
+            }
+            ComponentType.GEAR_INDICATOR -> {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text("DISPLAY:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                GearboxMaxMode.entries.forEach { mode ->
+                  SelectorOptionPill(
+                    label = mode.label,
+                    selected = selectedComp.gearboxMaxMode == mode,
+                    accent = VoltCyan,
+                    onClick = { onSetGearboxMaxMode(selectedComp.id, mode) },
+                  )
+                }
+              }
+            }
+            ComponentType.MULTIMETER -> {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text("MODE:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                MultimeterMode.entries.forEach { mode ->
+                  SelectorOptionPill(
+                    label = mode.shortLabel,
+                    selected = selectedComp.multimeterMode == mode,
+                    accent = SparkAmber,
+                    onClick = { onSetMultimeterMode(selectedComp.id, mode) },
+                  )
+                }
+              }
+            }
+            else -> Unit
           }
         }
       }
@@ -318,6 +556,12 @@ fun OscilloscopeAndControlsDock(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
+        val wavePath = remember { Path() }
+        val hasFaultDiag = remember(snapshot.diagnostics) {
+          snapshot.diagnostics.any { it.severity == DiagnosticSeverity.FAULT }
+        }
+        val selectedWireState = selectedWire?.let { snapshot.wireStates[it.id] }
+        val selectedCompState = selectedComp?.let { snapshot.componentStates[it.id] }
         Box(
           modifier = Modifier
             .weight(1f)
@@ -330,21 +574,30 @@ fun OscilloscopeAndControlsDock(
           Canvas(modifier = Modifier.matchParentSize()) {
             val cy = size.height / 2f
             drawLine(BlueprintBorder.copy(alpha = 0.5f), Offset(0f, cy), Offset(size.width, cy), strokeWidth = 1f)
-            val samples = snapshot.waveformSamples
-            if (samples.size > 1) {
-              val path = Path()
-              val dx = size.width / (samples.size - 1)
-              samples.forEachIndexed { idx, v ->
-                val x = idx * dx
-                val y = cy - (v.coerceIn(-1f, 1f) * (size.height * 0.42f))
-                if (idx == 0) path.moveTo(x, y) else path.lineTo(x, y)
-              }
-              drawPath(
-                path = path,
-                color = if (snapshot.diagnostics.any { it.severity == DiagnosticSeverity.FAULT }) FaultCrimson else VoltCyan,
-                style = Stroke(width = 2.2f, cap = StrokeCap.Round),
+            val samplesCount = 48
+            val tBase = animTimeProvider()
+            val dx = size.width / (samplesCount - 1)
+            val ampScale = size.height * 0.42f
+            wavePath.reset()
+            for (idx in 0 until samplesCount) {
+              val t = tBase + idx * 0.015f
+              val v = sampleScopePoint(
+                idx = idx,
+                t = t,
+                selectedWireState = selectedWireState,
+                selectedCompType = selectedComp?.type,
+                selectedCompState = selectedCompState,
+                snapshot = snapshot,
               )
+              val x = idx * dx
+              val y = cy - (v.coerceIn(-1f, 1f) * ampScale)
+              if (idx == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
             }
+            drawPath(
+              path = wavePath,
+              color = if (hasFaultDiag) FaultCrimson else VoltCyan,
+              style = Stroke(width = 2.2f, cap = StrokeCap.Round),
+            )
           }
           Text(
             text = snapshot.waveformLabel,
@@ -358,7 +611,7 @@ fun OscilloscopeAndControlsDock(
 
         Column(horizontalAlignment = Alignment.End, modifier = Modifier.padding(end = 2.dp)) {
           Text(
-            text = "${snapshot.engineRpm.toInt()} RPM",
+            text = "${snapshot.engineRpm.toInt()} RPM • ${displayRefreshHz.toInt()}Hz",
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
             color = if (snapshot.isSparkFiring) GroundEmerald else TextSecondary,
           )
@@ -424,55 +677,44 @@ fun OscilloscopeAndControlsDock(
         }
       }
 
-      // 3. Dynamic Rider Test Controls matching the parts actually placed on the canvas!
+      // 3. Dynamic Rider Test Controls matching the parts actually placed on the canvas
       AnimatedVisibility(visible = controlsExpanded) {
-        val hasAnyControl = hasStator || hasKey || hasKill || hasBeam || hasSignal || hasHazard || hasBrake || pushButtons.isNotEmpty() || toggleSwitches.isNotEmpty()
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          if (!hasAnyControl) {
-            Text(
-              text = "Test Bench: Add switches, push buttons, fuses, relays, or stator to control them live here.",
-              style = MaterialTheme.typography.labelSmall,
-              color = TextSecondary,
-            )
-          } else {
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              if (hasKey) {
-                ActionChipButton(
-                  icon = Icons.Rounded.Key,
-                  label = if (keyIsOn) "KEY ON" else "KEY OFF",
-                  active = keyIsOn,
-                  accent = GroundEmerald,
-                  onClick = onToggleKey,
-                  tag = "ctrl_key",
-                )
-              }
-              if (hasKill) {
-                ActionChipButton(
-                  icon = Icons.Rounded.PowerSettingsNew,
-                  label = if (killIsRun) "RUN" else "KILLED",
-                  active = killIsRun,
-                  accent = if (killIsRun) GroundEmerald else FaultCrimson,
-                  onClick = onToggleKill,
-                  tag = "ctrl_kill",
-                )
-              }
-              if (hasStator) {
-                ActionChipButton(
-                  icon = Icons.Rounded.Bolt,
-                  label = "KICK",
-                  active = snapshot.isCranking,
-                  accent = SparkAmber,
-                  onClick = onKickstart,
-                  tag = "ctrl_kick",
-                )
-              }
-              pushButtons.forEach { btn ->
+        val hasAnyControl = hasKey || hasKill || hasBeam || hasSignal || hasHazard || hasBrake || pushButtons.isNotEmpty() || toggleSwitches.isNotEmpty() || gearUpDownSwitches.isNotEmpty() || gearboxes.isNotEmpty()
+        if (!hasAnyControl) {
+          Text(
+            text = "Bench Controls: Add switches, push buttons, or gear switches to toggle them live here.",
+            style = MaterialTheme.typography.labelSmall,
+            color = TextSecondary,
+          )
+        } else {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            if (hasKey) {
+              ActionChipButton(
+                icon = Icons.Rounded.Key,
+                label = if (keyIsOn) "KEY ON" else "KEY OFF",
+                active = keyIsOn,
+                accent = GroundEmerald,
+                onClick = onToggleKey,
+                tag = "ctrl_key",
+              )
+            }
+            if (hasKill) {
+              ActionChipButton(
+                icon = Icons.Rounded.PowerSettingsNew,
+                label = if (killIsRun) "RUN" else "KILLED",
+                active = killIsRun,
+                accent = if (killIsRun) GroundEmerald else FaultCrimson,
+                onClick = onToggleKill,
+                tag = "ctrl_kill",
+              )
+            }
+            pushButtons.forEach { btn ->
                 Row(
                   modifier = Modifier
                     .height(40.dp)
@@ -555,34 +797,129 @@ fun OscilloscopeAndControlsDock(
                   tag = "ctrl_brake",
                 )
               }
-            }
+              gearUpDownSwitches.forEach { sw ->
+                ActionChipButton(
+                  icon = Icons.Rounded.ExpandMore,
+                  label = "GEAR DN",
+                  active = sw.gearShiftPress == GearShiftPress.DOWN,
+                  accent = VoltCyan,
+                  onClick = { onTriggerGearSwitch(sw.id, GearShiftPress.DOWN) },
+                  tag = "ctrl_gear_dn_${sw.id}",
+                )
+                ActionChipButton(
+                  icon = Icons.Rounded.ExpandLess,
+                  label = "GEAR UP",
+                  active = sw.gearShiftPress == GearShiftPress.UP,
+                  accent = GroundEmerald,
+                  onClick = { onTriggerGearSwitch(sw.id, GearShiftPress.UP) },
+                  tag = "ctrl_gear_up_${sw.id}",
+                )
+              }
+              if (gearUpDownSwitches.isEmpty() && gearboxes.isNotEmpty()) {
+                gearboxes.forEach { gb ->
+                  ActionChipButton(
+                    icon = Icons.Rounded.ExpandMore,
+                    label = "${gb.label} DN",
+                    active = false,
+                    accent = VoltCyan,
+                    onClick = { onShiftGearboxManual(gb.id, -1) },
+                  )
+                  ActionChipButton(
+                    icon = Icons.Rounded.ExpandLess,
+                    label = "${gb.label} UP (${if (gb.currentGear == 0) "N" else gb.currentGear})",
+                    active = gb.currentGear > 0,
+                    accent = GroundEmerald,
+                    onClick = { onShiftGearboxManual(gb.id, +1) },
+                  )
+                }
+              }
           }
+        }
+      }
 
-          if (hasStator) {
-            Row(
-              modifier = Modifier.fillMaxWidth(),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-              Text("THROTTLE", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-              Slider(
-                value = throttleRpm,
-                onValueChange = onThrottleChange,
-                valueRange = 1350f..9500f,
-                modifier = Modifier.weight(1f).height(28.dp),
-                colors = SliderDefaults.colors(
-                  thumbColor = if (engineRunning) SparkAmber else TextSecondary,
-                  activeTrackColor = if (engineRunning) SparkAmber else BlueprintBorder,
-                  inactiveTrackColor = BlueprintVoid,
-                ),
-              )
-              Text(
-                text = if (engineRunning) "${throttleRpm.toInt()} RPM" else "IDLE ${throttleRpm.toInt()}",
-                style = MaterialTheme.typography.labelSmall,
-                color = if (engineRunning) SparkAmberGlow else TextSecondary,
-              )
-            }
+      // 4. Always-Visible Bottom Throttle Slider & Kickstart Button Bar
+      Row(
+        modifier = Modifier
+          .fillMaxWidth()
+          .clip(RoundedCornerShape(10.dp))
+          .background(BlueprintVoid.copy(alpha = 0.72f))
+          .border(1.dp, BlueprintBorder, RoundedCornerShape(10.dp))
+          .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+      ) {
+        Row(
+          modifier = Modifier
+            .heightIn(min = 42.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(
+              if (snapshot.isCranking || engineRunning) SparkAmber.copy(alpha = 0.24f)
+              else BlueprintSurfaceElevated
+            )
+            .border(
+              width = 1.dp,
+              color = if (snapshot.isCranking) SparkAmberGlow else if (engineRunning) GroundEmerald else BlueprintBorder,
+              shape = RoundedCornerShape(8.dp),
+            )
+            .clickable { onKickstart() }
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .testTag("ctrl_kick"),
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.Bolt,
+            contentDescription = "Kickstart Engine",
+            tint = if (snapshot.isCranking || engineRunning) SparkAmberGlow else SparkAmber,
+            modifier = Modifier.size(16.dp),
+          )
+          Text(
+            text = if (snapshot.isCranking) "CRANK" else "KICK",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.ExtraBold),
+            color = if (snapshot.isCranking) SparkAmberGlow else TextPrimary,
+          )
+        }
+
+        Column(modifier = Modifier.weight(1f)) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "THROTTLE",
+              style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+              color = TextSecondary,
+            )
+            Text(
+              text = when {
+                engineRunning -> "${snapshot.engineRpm.toInt()} RPM"
+                snapshot.isCranking -> "CRANKING..."
+                hasStator -> "SET ${throttleRpm.toInt()} RPM"
+                else -> "${throttleRpm.toInt()} RPM (NO STATOR)"
+              },
+              style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+              color = when {
+                engineRunning -> SparkAmberGlow
+                snapshot.isCranking -> VoltCyan
+                else -> TextSecondary
+              },
+            )
           }
+          Slider(
+            value = throttleRpm,
+            onValueChange = onThrottleChange,
+            valueRange = 800f..12000f,
+            modifier = Modifier
+              .fillMaxWidth()
+              .height(26.dp)
+              .testTag("throttle_slider"),
+            colors = SliderDefaults.colors(
+              thumbColor = if (engineRunning) SparkAmberGlow else SparkAmber,
+              activeTrackColor = if (engineRunning) SparkAmber else VoltCyan.copy(alpha = 0.65f),
+              inactiveTrackColor = BlueprintSurfaceElevated,
+            ),
+          )
         }
       }
     }
@@ -621,6 +958,79 @@ fun OscilloscopeAndControlsDock(
       },
     )
   }
+
+  if (showWattageDialog && selectedComp != null) {
+    var wattageText by remember(selectedComp.id) {
+      mutableStateOf(selectedComp.effectiveWattage().toString())
+    }
+    AlertDialog(
+      onDismissRequest = { showWattageDialog = false },
+      containerColor = BlueprintSurfaceElevated,
+      title = { Text("Custom Light Wattage", color = TextPrimary) },
+      text = {
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+          Text(
+            text = "Enter wattage from 1W to 200W for ${selectedComp.label}",
+            style = MaterialTheme.typography.bodySmall,
+            color = TextSecondary,
+          )
+          OutlinedTextField(
+            value = wattageText,
+            onValueChange = { input ->
+              wattageText = input.filter { it.isDigit() }.take(3)
+            },
+            label = { Text("Watts (W)") },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+          )
+        }
+      },
+      confirmButton = {
+        val parsed = wattageText.toIntOrNull()
+        Button(
+          enabled = parsed != null && parsed in 1..200,
+          onClick = {
+            if (parsed != null) {
+              onSetLightWattage(selectedComp.id, parsed)
+            }
+            showWattageDialog = false
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = SparkAmber),
+        ) {
+          Text("Apply")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showWattageDialog = false }) {
+          Text("Cancel", color = TextSecondary)
+        }
+      },
+    )
+  }
+}
+
+@Composable
+private fun SelectorOptionPill(
+  label: String,
+  selected: Boolean,
+  accent: Color,
+  onClick: () -> Unit,
+) {
+  Box(
+    modifier = Modifier
+      .clip(RoundedCornerShape(6.dp))
+      .background(if (selected) accent.copy(alpha = 0.24f) else BlueprintVoid)
+      .border(1.dp, if (selected) accent else BlueprintBorder, RoundedCornerShape(6.dp))
+      .clickable { onClick() }
+      .padding(horizontal = 10.dp, vertical = 5.dp)
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+      color = if (selected) TextPrimary else TextSecondary,
+    )
+  }
 }
 
 @Composable
@@ -655,5 +1065,66 @@ private fun ActionChipButton(
       style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
       color = if (active) TextPrimary else TextSecondary,
     )
+  }
+}
+
+private fun sampleScopePoint(
+  idx: Int,
+  t: Float,
+  selectedWireState: com.example.sim.WireRuntimeState?,
+  selectedCompType: ComponentType?,
+  selectedCompState: com.example.sim.ComponentRuntimeState?,
+  snapshot: SimulationSnapshot,
+): Float {
+  if (selectedWireState != null) {
+    return when (selectedWireState.signalKind) {
+      SignalKind.AC_STATOR -> {
+        val freq = (snapshot.engineRpm / 60f).coerceAtLeast(1f) * 0.35f
+        (sin(2.0 * PI * freq * t) * (snapshot.statorAcVoltage / 42f).coerceIn(0.15f, 1f)).toFloat()
+      }
+      SignalKind.HV_CDI_PULSE -> {
+        val period = (60f / snapshot.engineRpm.coerceAtLeast(300f)).coerceIn(0.05f, 0.4f)
+        val phase = (t % period) / period
+        if (phase < 0.12f) 0.95f else if (phase < 0.22f) -0.45f else 0f
+      }
+      SignalKind.PULSED_FLASHER -> if (snapshot.flasherPhaseOn) 0.85f else 0.0f
+      SignalKind.DC_POWER -> (selectedWireState.voltage / 15f).coerceIn(0.1f, 0.95f)
+      SignalKind.FAULT_SHORT -> ((idx % 2) * 2 - 1) * 0.95f
+      SignalKind.GROUND, SignalKind.NONE -> 0f
+    }
+  }
+  if (selectedCompType != null && selectedCompState != null) {
+    return when (selectedCompType) {
+      ComponentType.STATOR_COIL -> {
+        if (selectedCompState.isEnergized) {
+          val freq = (snapshot.engineRpm / 60f).coerceAtLeast(1f) * 0.35f
+          (sin(2.0 * PI * freq * t) * (snapshot.statorAcVoltage / 42f).coerceIn(0.15f, 1f)).toFloat()
+        } else 0f
+      }
+      ComponentType.CDI_UNIT, ComponentType.IGNITION_COIL -> {
+        if (selectedCompState.sparkActive) {
+          val period = (60f / snapshot.engineRpm.coerceAtLeast(300f)).coerceIn(0.05f, 0.4f)
+          val phase = (t % period) / period
+          if (phase < 0.12f) 0.98f else if (phase < 0.20f) -0.40f else 0f
+        } else 0f
+      }
+      ComponentType.TACHOMETER -> {
+        if (selectedCompState.tachRpm > 50f) {
+          val period = (60f / selectedCompState.tachRpm.coerceAtLeast(300f)).coerceIn(0.05f, 0.4f)
+          val phase = (t % period) / period
+          if (phase < 0.15f) 0.92f else 0f
+        } else 0f
+      }
+      ComponentType.FLASHER_RELAY, ComponentType.TURN_SIGNAL_L, ComponentType.TURN_SIGNAL_R -> {
+        if (selectedCompState.flasherOn) 0.85f else 0f
+      }
+      else -> if (selectedCompState.isEnergized) (selectedCompState.voltage / 15f).coerceIn(0.15f, 0.92f) else 0f
+    }
+  }
+  return if (snapshot.engineRpm > 80f) {
+    val ripple = sin(2.0 * PI * 4.0 * t).toFloat() * 0.04f
+    ((snapshot.systemBusVoltage / 15f) + ripple).coerceIn(0f, 1f)
+  } else {
+    (snapshot.systemBusVoltage / 15f).coerceIn(0f, 1f)
   }
 }

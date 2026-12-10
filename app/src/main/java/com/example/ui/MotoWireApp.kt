@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.NoteAdd
 import androidx.compose.material.icons.rounded.OpenWith
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -49,20 +50,29 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.isActive
 import com.example.data.HarnessPresets
 import com.example.model.WireColor
 import com.example.ui.components.HarnessLibrarySheet
@@ -91,10 +101,47 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
   val engineRunning by viewModel.engineRunning.collectAsStateWithLifecycle()
   val savedHarnesses by viewModel.savedHarnesses.collectAsStateWithLifecycle()
   val banner by viewModel.statusBanner.collectAsStateWithLifecycle()
+  val displayRefreshHz by viewModel.displayRefreshHz.collectAsStateWithLifecycle()
 
   val density = LocalDensity.current
+  val view = LocalView.current
+  val lifecycleOwner = LocalLifecycleOwner.current
+  val animTimeState = remember { mutableFloatStateOf(0f) }
+  val animTimeProvider = remember { { animTimeState.floatValue } }
+
+  LaunchedEffect(lifecycleOwner, viewModel) {
+    lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+      var lastFrameNanos = 0L
+      var smoothedHz = (view.display?.refreshRate ?: 60f).coerceIn(30f, 120f)
+      while (isActive) {
+        withFrameNanos { frameTimeNanos ->
+          val dt = if (lastFrameNanos == 0L) {
+            1f / smoothedHz
+          } else {
+            ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(1f / 144f, 0.05f)
+          }
+          lastFrameNanos = frameTimeNanos
+          val displayRate = view.display?.refreshRate?.takeIf { it in 24f..144f }
+          val instantHz = (1f / dt).coerceIn(30f, 120f)
+          val measuredHz = displayRate ?: instantHz
+          smoothedHz = smoothedHz * 0.85f + measuredHz * 0.15f
+          animTimeState.floatValue = viewModel.onVsyncFrame(dt, smoothedHz)
+        }
+      }
+    }
+  }
+
   var panOffset by remember { mutableStateOf(Offset(24f, 40f)) }
   var zoomScale by remember { mutableFloatStateOf(0.85f) }
+  var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+
+  fun applyZoomTarget(targetZoom: Float) {
+    val clamped = targetZoom.coerceIn(0.25f, 2.50f)
+    val factor = clamped / zoomScale
+    val center = Offset(canvasSize.width / 2f, canvasSize.height / 2f)
+    panOffset = (panOffset - center) * factor + center
+    zoomScale = clamped
+  }
 
   var showPartsTray by remember { mutableStateOf(false) }
   var showLibrary by remember { mutableStateOf(false) }
@@ -138,6 +185,8 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
       OscilloscopeAndControlsDock(
         document = doc,
         snapshot = snapshot,
+        animTimeProvider = animTimeProvider,
+        displayRefreshHz = displayRefreshHz,
         selectedComponentId = selectedCompId,
         selectedWireId = selectedWireId,
         throttleRpm = throttleRpm,
@@ -153,6 +202,16 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         onPushButtonPress = viewModel::setPushButtonPressed,
         onTogglePushButtonLatchMode = viewModel::togglePushButtonLatchMode,
         onSetFuseRating = viewModel::setFuseRating,
+        onSetCdiMode = viewModel::setCdiMode,
+        onSetRegulatorType = viewModel::setRegulatorType,
+        onSetLightTech = viewModel::setLightTechnology,
+        onSetLightWattage = viewModel::setLightWattage,
+        onSetFlasherType = viewModel::setFlasherType,
+        onSetTimerDelay = viewModel::setTimerDelay,
+        onSetGearboxMaxMode = viewModel::setGearboxMaxMode,
+        onShiftGearboxManual = viewModel::shiftGearboxManual,
+        onTriggerGearSwitch = viewModel::triggerGearUpDownSwitch,
+        onSetMultimeterMode = viewModel::setMultimeterMode,
         onRenameComponent = viewModel::renameComponent,
         onThrottleChange = viewModel::setThrottleRpm,
         onSetWireColor = { wc -> viewModel.setWireColorChoice(wc) },
@@ -174,10 +233,12 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
       modifier = Modifier
         .fillMaxSize()
         .padding(innerPadding)
+        .onSizeChanged { canvasSize = it }
     ) {
       SchematicCanvas(
         document = doc,
         snapshot = snapshot,
+        animTimeProvider = animTimeProvider,
         editorMode = editorMode,
         selectedComponentId = selectedCompId,
         selectedWireId = selectedWireId,
@@ -192,6 +253,7 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         onSelectWire = viewModel::selectWire,
         onToggleComponentAction = viewModel::toggleComponentAction,
         onPushButtonPress = viewModel::setPushButtonPressed,
+        onTriggerGearSwitch = viewModel::triggerGearUpDownSwitch,
         onMoveComponent = viewModel::moveComponent,
         onAddWire = viewModel::addWire,
       )
@@ -208,25 +270,87 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
           modifier = Modifier.align(Alignment.Center),
         )
       } else {
-        Surface(
-          color = BlueprintSurface.copy(alpha = 0.86f),
-          shape = RoundedCornerShape(8.dp),
-          modifier = Modifier
-            .align(Alignment.TopStart)
-            .padding(10.dp)
-            .border(1.dp, BlueprintBorder, RoundedCornerShape(8.dp)),
-        ) {
-          val hint = when (editorMode) {
-            EditorMode.WIRE -> "Drag pin-to-pin (or tap 2 pins) to wire • Pick wire color above"
-            EditorMode.MOVE -> "Drag parts to arrange • Pinch/drag grid to pan & zoom"
-            EditorMode.TEST -> "Tap/hold buttons & switches on diagram • Tap wires to probe"
+          Surface(
+            color = BlueprintSurface.copy(alpha = 0.86f),
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier
+              .align(Alignment.TopStart)
+              .padding(start = 10.dp, top = 10.dp, end = 160.dp)
+              .border(1.dp, BlueprintBorder, RoundedCornerShape(8.dp)),
+          ) {
+            val hint = when (editorMode) {
+              EditorMode.WIRE -> "Drag pin-to-pin (or tap 2 pins) to wire • Pick wire color above"
+              EditorMode.MOVE -> "Drag parts to arrange • Pinch/drag grid to pan & zoom"
+              EditorMode.TEST -> "Tap/hold buttons & switches on diagram • Tap wires to probe"
+            }
+            Text(
+              text = hint,
+              style = MaterialTheme.typography.labelSmall,
+              color = TextSecondary,
+              maxLines = 2,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            )
           }
-          Text(
-            text = hint,
-            style = MaterialTheme.typography.labelSmall,
-            color = TextSecondary,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-          )
+      }
+
+      // Floating Zoom In / Zoom % / Zoom Out Pill Bar
+      Surface(
+        color = BlueprintSurface.copy(alpha = 0.92f),
+        shape = RoundedCornerShape(12.dp),
+        tonalElevation = 4.dp,
+        modifier = Modifier
+          .align(Alignment.TopEnd)
+          .padding(10.dp)
+          .border(1.dp, BlueprintBorder, RoundedCornerShape(12.dp)),
+      ) {
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          horizontalArrangement = Arrangement.spacedBy(2.dp),
+          modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
+        ) {
+          IconButton(
+            onClick = { applyZoomTarget(zoomScale / 1.25f) },
+            enabled = zoomScale > 0.26f,
+            modifier = Modifier
+              .size(40.dp)
+              .testTag("zoom_out_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Remove,
+              contentDescription = "Zoom Out",
+              tint = if (zoomScale > 0.26f) TextPrimary else TextSecondary.copy(alpha = 0.35f),
+              modifier = Modifier.size(18.dp),
+            )
+          }
+          Box(
+            modifier = Modifier
+              .clip(RoundedCornerShape(6.dp))
+              .clickable { applyZoomTarget(0.85f) }
+              .padding(horizontal = 6.dp, vertical = 6.dp)
+              .testTag("zoom_reset_button"),
+            contentAlignment = Alignment.Center,
+          ) {
+            Text(
+              text = "${(zoomScale * 100f).roundToInt()}%",
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+              color = SparkAmberGlow,
+            )
+          }
+          IconButton(
+            onClick = { applyZoomTarget(zoomScale * 1.25f) },
+            enabled = zoomScale < 2.49f,
+            modifier = Modifier
+              .size(40.dp)
+              .testTag("zoom_in_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Add,
+              contentDescription = "Zoom In",
+              tint = if (zoomScale < 2.49f) TextPrimary else TextSecondary.copy(alpha = 0.35f),
+              modifier = Modifier.size(18.dp),
+            )
+          }
         }
       }
     }
@@ -489,11 +613,21 @@ private fun WorkbenchTopBar(
             ) {
               Box(
                 modifier = Modifier
-                  .size(11.dp)
+                  .size(12.dp)
                   .clip(CircleShape)
                   .background(Color(wc.hex))
                   .border(1.dp, Color.White.copy(alpha = 0.5f), CircleShape)
-              )
+              ) {
+                wc.stripeHex?.let { stripe ->
+                  Box(
+                    modifier = Modifier
+                      .align(Alignment.Center)
+                      .fillMaxWidth()
+                      .height(3.dp)
+                      .background(Color(stripe))
+                  )
+                }
+              }
               Text(
                 text = wc.shortCode,
                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),

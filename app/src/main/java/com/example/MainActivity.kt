@@ -1,6 +1,8 @@
 package com.example
 
+import android.os.Build
 import android.os.Bundle
+import android.view.Display
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -18,6 +20,7 @@ import com.example.ui.theme.MotoWireTheme
 class MainActivity : ComponentActivity() {
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    configureDisplayRefreshRate()
     enableEdgeToEdge(
       statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
       navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
@@ -35,6 +38,26 @@ class MainActivity : ComponentActivity() {
         )
         MotoWireApp(viewModel = vm)
       }
+    }
+  }
+
+  @Suppress("DEPRECATION")
+  private fun configureDisplayRefreshRate() {
+    val activeDisplay: Display? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+      display ?: windowManager.defaultDisplay
+    } else {
+      windowManager.defaultDisplay
+    }
+    val curMode = activeDisplay?.mode ?: return
+    val bestRate = activeDisplay.supportedModes
+      .filter { it.physicalWidth == curMode.physicalWidth && it.physicalHeight == curMode.physicalHeight }
+      .map { it.refreshRate }
+      .filter { it in 30f..120.5f }
+      .maxOrNull()
+    if (bestRate != null) {
+      val params = window.attributes
+      params.preferredRefreshRate = bestRate
+      window.attributes = params
     }
   }
 }

@@ -39,6 +39,12 @@ data class WireRuntimeState(
   val isFaultShort: Boolean = false,
 )
 
+data class TimerTrackState(
+  val prevTrigHigh: Boolean = false,
+  val edgeTimeSec: Float = -1000f,
+  val hasTriggered: Boolean = false,
+)
+
 data class ComponentRuntimeState(
   val componentId: String,
   val statusText: String,
@@ -53,6 +59,11 @@ data class ComponentRuntimeState(
   val brakeActive: Boolean = false,
   val flasherOn: Boolean = false,
   val relayEnergized: Boolean = false,
+  val indicatedGearText: String? = null,
+  val meterPrimaryText: String? = null,
+  val meterSecondaryText: String? = null,
+  val continuityBeep: Boolean = false,
+  val tachRpm: Float = 0f,
   val isFaulted: Boolean = false,
   val faultMessage: String? = null,
 )
@@ -73,6 +84,7 @@ data class SimulationSnapshot(
   val componentStates: Map<String, ComponentRuntimeState> = emptyMap(),
   val diagnostics: List<DiagnosticMessage> = emptyList(),
   val trippedFuseIds: Set<String> = emptySet(),
+  val nextTimerTrackers: Map<String, TimerTrackState> = emptyMap(),
   val waveformSamples: List<Float> = emptyList(),
   val waveformLabel: String = "Select a wire or part to probe",
 )

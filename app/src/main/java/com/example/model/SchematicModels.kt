@@ -8,6 +8,8 @@ enum class ComponentCategory(val title: String) {
   SWITCHES_CONTROLS("Relays, Buttons & Switches"),
   LIGHTING_LOADS("Lights & Loads"),
   WIRING_BUS("Ground & Splices"),
+  METERS_TEST("Meters & Instruments"),
+  MISC("Misc (555, Diode & Gearbox)"),
 }
 
 enum class ComponentType(
@@ -29,6 +31,7 @@ enum class ComponentType(
 
   RELAY_4PIN("12V 4-Pin Relay", "RELAY 4P", ComponentCategory.SWITCHES_CONTROLS, 154f, 118f),
   RELAY_5PIN("12V 5-Pin SPDT Relay", "RELAY 5P", ComponentCategory.SWITCHES_CONTROLS, 158f, 126f),
+  STARTER_RELAY("Starter Relay / Solenoid", "START RLY", ComponentCategory.SWITCHES_CONTROLS, 156f, 118f),
   PUSH_BUTTON("Push Button Switch", "BTN", ComponentCategory.SWITCHES_CONTROLS, 136f, 86f),
   TOGGLE_SWITCH("SPST Toggle Switch", "SW", ComponentCategory.SWITCHES_CONTROLS, 136f, 86f),
   IGNITION_SWITCH("Key Ignition Switch", "KEY SW", ComponentCategory.SWITCHES_CONTROLS, 156f, 114f),
@@ -45,9 +48,22 @@ enum class ComponentType(
   TURN_SIGNAL_L("Left Turn Signal", "SIG L", ComponentCategory.LIGHTING_LOADS, 136f, 88f),
   TURN_SIGNAL_R("Right Turn Signal", "SIG R", ComponentCategory.LIGHTING_LOADS, 136f, 88f),
   HORN("12V Horn", "HORN", ComponentCategory.LIGHTING_LOADS, 138f, 92f),
+  DUAL_HORN("Dual Horn (Hi/Lo)", "DUAL HORN", ComponentCategory.LIGHTING_LOADS, 152f, 108f),
 
   GROUND_BUS("Chassis Ground", "GND 0V", ComponentCategory.WIRING_BUS, 112f, 76f),
   JUNCTION_NODE("4-Way Splice Bus", "SPLICE", ComponentCategory.WIRING_BUS, 118f, 90f),
+
+  VOLTMETER("Digital Voltmeter", "VOLTMETER", ComponentCategory.METERS_TEST, 154f, 108f),
+  VOLT_AMMETER("Voltmeter + Ammeter", "V/A METER", ComponentCategory.METERS_TEST, 172f, 124f),
+  MULTIMETER("Digital Multimeter", "MULTIMETER", ComponentCategory.METERS_TEST, 182f, 146f),
+  TACHOMETER("Tachometer (RPM)", "TACH", ComponentCategory.METERS_TEST, 166f, 132f),
+
+  DIODE("Blocking Diode (3A)", "DIODE", ComponentCategory.MISC, 144f, 86f),
+  NE555_DELAY_OFF("NE555 Delay-Off Timer", "555 OFF", ComponentCategory.MISC, 158f, 114f),
+  NE555_DELAY_ON("NE555 Delay-On Timer", "555 ON", ComponentCategory.MISC, 158f, 114f),
+  TRANSMISSION_GEARBOX("Transmission Gearbox", "GEARBOX", ComponentCategory.MISC, 184f, 176f),
+  GEAR_INDICATOR("Gear Indicator Display", "GEAR IND", ComponentCategory.MISC, 180f, 176f),
+  GEAR_UP_DOWN_SWITCH("Gear Up / Down Switch", "UP/DN SW", ComponentCategory.MISC, 152f, 108f),
 }
 
 enum class PinSide {
@@ -78,6 +94,12 @@ enum class WireColor(
   BROWN("Brown (Tail/Acc)", "BRN", 0xFFB45309),
   GREEN_YELLOW("Grn/Yel (Brake)", "G/Y", 0xFF84CC16, 0xFFFACC15),
   GREY("Grey (Flasher)", "GRY", 0xFF9CA3AF),
+  PINK("Pink (Stator/Horn)", "PNK", 0xFFF472B6),
+  PURPLE("Purple (Aux/Tach)", "PRP", 0xFFA855F7),
+  RED_WHITE("Red/Wht (Main Sw)", "R/W", 0xFFEF4444, 0xFFF8FAFC),
+  YELLOW_RED("Yel/Red (Start)", "Y/R", 0xFFFACC15, 0xFFEF4444),
+  WHITE_BLUE("Wht/Blu (Charge)", "W/BL", 0xFFE2E8F0, 0xFF3B82F6),
+  ORANGE_WHITE("Org/Wht (Sig/Ign)", "O/W", 0xFFF97316, 0xFFF8FAFC),
 }
 
 data class PinDefinition(
@@ -88,9 +110,28 @@ data class PinDefinition(
   val recommendedColor: WireColor,
 )
 
-enum class CdiMode(val label: String) {
-  AC_CDI("AC-CDI"),
-  DC_CDI("DC-CDI"),
+enum class CdiMode(val label: String, val shortLabel: String) {
+  AC_CDI("AC-CDI (Stock)", "AC-CDI"),
+  DC_CDI("DC-CDI (+12V)", "DC-CDI"),
+  RACING_AC_CDI("Racing AC-CDI", "RACE AC"),
+  TCI_IGNITION("TCI Inductive", "TCI 12V"),
+}
+
+enum class RegulatorType(val label: String, val shortLabel: String) {
+  FULL_WAVE_SHUNT("Full-Wave Shunt", "FULL-WV"),
+  HALF_WAVE_AC("Half-Wave 4-Pin", "HALF-WV"),
+  MOSFET_SERIES("MOSFET Series", "MOSFET"),
+  AC_ONLY_LIMITER("AC Limiter (No DC)", "AC-LIM"),
+}
+
+enum class LightTechnology(val label: String) {
+  BULB("Bulb"),
+  LED("LED"),
+}
+
+enum class FlasherType(val label: String, val shortLabel: String) {
+  THERMAL_2PIN("Thermal (Bulb)", "THERMAL"),
+  LED_ELECTRONIC("Electronic (LED)", "LED RLY"),
 }
 
 enum class IgnitionKeyState(val label: String) {
@@ -108,6 +149,28 @@ enum class BeamSwitchState(val label: String) {
   OFF("OFF"),
   LOW("LO"),
   HIGH("HI"),
+}
+
+enum class GearboxMaxMode(val label: String, val shortLabel: String, val maxGear: Int) {
+  FOUR_SPEED("4th Gear On (N–4)", "4th Gear", 4),
+  FIVE_SPEED("5th Gear Only (N–5)", "5th Gear", 5),
+  SIX_SPEED("6th Gear (N–6)", "6th Gear", 6),
+}
+
+enum class GearShiftPress {
+  NONE,
+  UP,
+  DOWN,
+}
+
+enum class MultimeterMode(val shortLabel: String, val unitLabel: String, val displayName: String) {
+  DC_VOLTS("DC V", "V⎓", "DC Voltage"),
+  AC_VOLTS("AC V", "V~", "AC Voltage"),
+  DC_AMPS("DC A", "A⎓", "DC Amps"),
+  RESISTANCE("Ω", "Ω", "Resistance"),
+  CONTINUITY("CONT", "BEEP", "Continuity"),
+  DIODE("DIODE", "VF", "Diode Drop"),
+  FREQUENCY("Hz", "Hz", "Frequency / RPM"),
 }
 
 @JsonClass(generateAdapter = true)
@@ -129,10 +192,39 @@ data class PlacedComponent(
   val switchClosed: Boolean = false,
   val hazardOn: Boolean = false,
   val cdiMode: CdiMode = CdiMode.AC_CDI,
+  val regulatorType: RegulatorType = RegulatorType.FULL_WAVE_SHUNT,
+  val lightTech: LightTechnology = LightTechnology.BULB,
+  val customWattage: Int? = null,
+  val flasherType: FlasherType = FlasherType.LED_ELECTRONIC,
+  val timerDelaySec: Float = 3.0f,
+  val currentGear: Int = 0,
+  val gearboxMaxMode: GearboxMaxMode = GearboxMaxMode.FIVE_SPEED,
+  val gearShiftPress: GearShiftPress = GearShiftPress.NONE,
+  val multimeterMode: MultimeterMode = MultimeterMode.DC_VOLTS,
   val fuseRatingAmps: Int = 15,
   val fuseBlown: Boolean = false,
   val batteryChargePct: Float = 92f,
-)
+) {
+  fun effectiveWattage(): Int = customWattage ?: LightWattageCatalog.defaultWattage(type, lightTech)
+}
+
+object LightWattageCatalog {
+  fun defaultWattage(type: ComponentType, tech: LightTechnology): Int = when (type) {
+    ComponentType.HEADLIGHT -> if (tech == LightTechnology.LED) 18 else 35
+    ComponentType.AUX_LIGHT -> if (tech == LightTechnology.LED) 25 else 45
+    ComponentType.TAILLIGHT -> if (tech == LightTechnology.LED) 5 else 21
+    ComponentType.TURN_SIGNAL_L, ComponentType.TURN_SIGNAL_R -> if (tech == LightTechnology.LED) 2 else 10
+    else -> 12
+  }
+
+  fun presetWattages(type: ComponentType): List<Int> = when (type) {
+    ComponentType.HEADLIGHT -> listOf(12, 18, 25, 35, 55, 65, 100)
+    ComponentType.AUX_LIGHT -> listOf(10, 18, 25, 40, 55, 80)
+    ComponentType.TAILLIGHT -> listOf(2, 5, 10, 18, 21, 27)
+    ComponentType.TURN_SIGNAL_L, ComponentType.TURN_SIGNAL_R -> listOf(1, 2, 5, 10, 15, 21)
+    else -> listOf(5, 10, 20, 35)
+  }
+}
 
 @JsonClass(generateAdapter = true)
 data class WireConnection(
@@ -188,6 +280,12 @@ object ComponentPinCatalog {
       PinDefinition("COM_30", "30", PinSide.LEFT, 0.75f, WireColor.RED),
       PinDefinition("NC_87A", "87a", PinSide.RIGHT, 0.30f, WireColor.WHITE),
       PinDefinition("NO_87", "87", PinSide.RIGHT, 0.72f, WireColor.BLUE),
+    )
+    ComponentType.STARTER_RELAY -> listOf(
+      PinDefinition("SW_85", "SW+", PinSide.LEFT, 0.28f, WireColor.YELLOW_RED),
+      PinDefinition("GND_86", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+      PinDefinition("BAT_30", "BAT+", PinSide.LEFT, 0.72f, WireColor.RED),
+      PinDefinition("MTR_87", "MTR", PinSide.RIGHT, 0.50f, WireColor.RED),
     )
     ComponentType.PUSH_BUTTON -> listOf(
       PinDefinition("IN", "IN", PinSide.LEFT, 0.50f, WireColor.BLACK),
@@ -278,6 +376,11 @@ object ComponentPinCatalog {
       PinDefinition("IN", "+12V", PinSide.LEFT, 0.45f, WireColor.BLACK),
       PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
     )
+    ComponentType.DUAL_HORN -> listOf(
+      PinDefinition("IN_HI", "HI+", PinSide.LEFT, 0.30f, WireColor.BLACK),
+      PinDefinition("IN_LO", "LO+", PinSide.LEFT, 0.70f, WireColor.PINK),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
     ComponentType.GROUND_BUS -> listOf(
       PinDefinition("GND", "GND", PinSide.TOP, 0.50f, WireColor.GREEN),
       PinDefinition("GND_L", "GND", PinSide.LEFT, 0.50f, WireColor.GREEN),
@@ -288,6 +391,63 @@ object ComponentPinCatalog {
       PinDefinition("B", "B", PinSide.TOP, 0.50f, WireColor.RED),
       PinDefinition("C", "C", PinSide.RIGHT, 0.50f, WireColor.RED),
       PinDefinition("D", "D", PinSide.BOTTOM, 0.50f, WireColor.RED),
+    )
+    ComponentType.NE555_DELAY_OFF, ComponentType.NE555_DELAY_ON -> listOf(
+      PinDefinition("VCC", "+12V", PinSide.LEFT, 0.28f, WireColor.RED),
+      PinDefinition("TRIG", "TRG", PinSide.LEFT, 0.72f, WireColor.YELLOW),
+      PinDefinition("OUT", "OUT", PinSide.RIGHT, 0.50f, WireColor.BLUE),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.TRANSMISSION_GEARBOX -> listOf(
+      PinDefinition("UP_IN", "UP+", PinSide.LEFT, 0.32f, WireColor.YELLOW_RED),
+      PinDefinition("DN_IN", "DN+", PinSide.LEFT, 0.68f, WireColor.WHITE_BLUE),
+      PinDefinition("G_N", "N", PinSide.RIGHT, 0.14f, WireColor.GREEN_YELLOW),
+      PinDefinition("G_1", "1", PinSide.RIGHT, 0.26f, WireColor.PINK),
+      PinDefinition("G_2", "2", PinSide.RIGHT, 0.38f, WireColor.BLUE_YELLOW),
+      PinDefinition("G_3", "3", PinSide.RIGHT, 0.50f, WireColor.BROWN),
+      PinDefinition("G_4", "4", PinSide.RIGHT, 0.62f, WireColor.ORANGE),
+      PinDefinition("G_5", "5", PinSide.RIGHT, 0.74f, WireColor.LIGHT_BLUE),
+      PinDefinition("G_6", "6", PinSide.RIGHT, 0.86f, WireColor.PURPLE),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.GEAR_INDICATOR -> listOf(
+      PinDefinition("G_N", "N", PinSide.LEFT, 0.14f, WireColor.GREEN_YELLOW),
+      PinDefinition("G_1", "1", PinSide.LEFT, 0.26f, WireColor.PINK),
+      PinDefinition("G_2", "2", PinSide.LEFT, 0.38f, WireColor.BLUE_YELLOW),
+      PinDefinition("G_3", "3", PinSide.LEFT, 0.50f, WireColor.BROWN),
+      PinDefinition("G_4", "4", PinSide.LEFT, 0.62f, WireColor.ORANGE),
+      PinDefinition("G_5", "5", PinSide.LEFT, 0.74f, WireColor.LIGHT_BLUE),
+      PinDefinition("G_6", "6", PinSide.LEFT, 0.86f, WireColor.PURPLE),
+      PinDefinition("VCC", "+12V", PinSide.RIGHT, 0.42f, WireColor.RED),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.GEAR_UP_DOWN_SWITCH -> listOf(
+      PinDefinition("IN", "+12V", PinSide.LEFT, 0.50f, WireColor.BLACK),
+      PinDefinition("UP", "UP", PinSide.RIGHT, 0.30f, WireColor.YELLOW_RED),
+      PinDefinition("DN", "DN", PinSide.RIGHT, 0.72f, WireColor.WHITE_BLUE),
+    )
+    ComponentType.VOLTMETER -> listOf(
+      PinDefinition("POS", "V+", PinSide.LEFT, 0.42f, WireColor.RED),
+      PinDefinition("NEG", "V-", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.VOLT_AMMETER -> listOf(
+      PinDefinition("V_POS", "V+", PinSide.LEFT, 0.28f, WireColor.RED),
+      PinDefinition("SHUNT_IN", "A IN", PinSide.LEFT, 0.72f, WireColor.YELLOW),
+      PinDefinition("SHUNT_OUT", "A OUT", PinSide.RIGHT, 0.50f, WireColor.RED),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.MULTIMETER -> listOf(
+      PinDefinition("POS", "RED+", PinSide.LEFT, 0.48f, WireColor.RED),
+      PinDefinition("COM", "COM-", PinSide.RIGHT, 0.48f, WireColor.BLACK),
+    )
+    ComponentType.TACHOMETER -> listOf(
+      PinDefinition("PWR", "+12V", PinSide.LEFT, 0.30f, WireColor.RED),
+      PinDefinition("SIG", "SIG", PinSide.LEFT, 0.72f, WireColor.PURPLE),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.DIODE -> listOf(
+      PinDefinition("ANODE", "A+", PinSide.LEFT, 0.50f, WireColor.RED),
+      PinDefinition("CATHODE", "K-", PinSide.RIGHT, 0.50f, WireColor.BLACK),
     )
   }
 

@@ -8,15 +8,24 @@ import com.example.model.BeamSwitchState
 import com.example.model.CdiMode
 import com.example.model.ComponentPinCatalog
 import com.example.model.ComponentType
+import com.example.model.FlasherType
+import com.example.model.GearShiftPress
+import com.example.model.GearboxMaxMode
 import com.example.model.HarnessDocument
 import com.example.model.IgnitionKeyState
+import com.example.model.LightTechnology
+import com.example.model.MultimeterMode
 import com.example.model.PlacedComponent
+import com.example.model.RegulatorType
 import com.example.model.SignalSwitchState
 import com.example.model.WireColor
 import com.example.model.WireConnection
 import com.example.sim.MotorcycleCircuitSolver
 import com.example.sim.SimulationSnapshot
+import com.example.sim.TimerTrackState
 import java.util.UUID
+import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -75,6 +84,9 @@ class MotoWireViewModel(
   private val _simSnapshot = MutableStateFlow(SimulationSnapshot())
   val simSnapshot: StateFlow<SimulationSnapshot> = _simSnapshot.asStateFlow()
 
+  private val _displayRefreshHz = MutableStateFlow(60f)
+  val displayRefreshHz: StateFlow<Float> = _displayRefreshHz.asStateFlow()
+
   private val _statusBanner = MutableStateFlow<String?>(null)
   val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
 
@@ -88,87 +100,180 @@ class MotoWireViewModel(
   private var currentRpm = 0f
   private var kickRemainingSec = 0f
   private var simTimeSec = 0f
+  private var solveAccumSec = 0f
+  private var lastSolvedRpm = -1f
+  private var lastStarterMotorCranking = false
+  private var lastSolvedDoc: HarnessDocument? = null
+  private var lastSolvedCompId: String? = null
+  private var lastSolvedWireId: String? = null
+  private var lastSolvedEStart: Boolean = false
+  private var lastSolvedThrottle: Float = -1f
+  private var timerTrackers: Map<String, TimerTrackState> = emptyMap()
 
   init {
-    startSimulationLoop()
+    onVsyncFrame(dtSec = 1f / 60f, measuredHz = 60f)
   }
 
-  private fun startSimulationLoop() {
-    viewModelScope.launch {
-      val dt = 0.033f
-      while (true) {
-        simTimeSec += dt
-        val doc = _activeDocument.value
+  /**
+   * Advances simulation physics & circuit solver in lockstep with the device's Choreographer VSYNC
+   * across 30Hz–120Hz displays. Returns the updated continuous animation clock (seconds) for
+   * DrawScope-only animations without triggering Compose recomposition every frame.
+   */
+  fun onVsyncFrame(dtSec: Float, measuredHz: Float): Float {
+    val dt = dtSec.coerceIn(1f / 144f, 0.05f)
+    simTimeSec += dt
 
-        val preSolve = MotorcycleCircuitSolver.solve(
-          components = doc.components,
-          wires = doc.wires,
-          engineRpm = currentRpm,
-          isCranking = _eStartHeld.value,
-          simTimeSec = simTimeSec,
-          selectedWireId = _selectedWireId.value,
-          selectedComponentId = _selectedComponentId.value,
-        )
+    val clampedHz = measuredHz.coerceIn(30f, 120f)
+    if (abs(clampedHz - _displayRefreshHz.value) >= 2f) {
+      _displayRefreshHz.value = clampedHz.roundToInt().toFloat()
+    }
 
-        val starterMotorCranking = doc.components.any { c ->
-          (c.type == ComponentType.STARTER_MOTOR || c.type == ComponentType.STARTER_SYSTEM) &&
-            preSolve.componentStates[c.id]?.isEnergized == true
-        }
+    if (kickRemainingSec > 0f) {
+      kickRemainingSec = (kickRemainingSec - dt).coerceAtLeast(0f)
+    }
 
-        if (kickRemainingSec > 0f) {
-          kickRemainingSec = (kickRemainingSec - dt).coerceAtLeast(0f)
-        }
+    val doc = _activeDocument.value
+    val selComp = _selectedComponentId.value
+    val selWire = _selectedWireId.value
+    val eStart = _eStartHeld.value
+    val throttle = _throttleRpm.value
 
-        val cranking = starterMotorCranking
-        val targetCrankRpm = when {
-          cranking -> 460f
-          kickRemainingSec > 0f -> 520f
-          else -> 0f
-        }
+    val inputsChanged = doc !== lastSolvedDoc ||
+      selComp != lastSolvedCompId ||
+      selWire != lastSolvedWireId ||
+      eStart != lastSolvedEStart ||
+      throttle != lastSolvedThrottle
 
-        if (preSolve.isSparkFiring && (currentRpm > 220f || targetCrankRpm > 220f)) {
-          _engineRunning.value = true
-        } else if (!preSolve.isSparkFiring) {
-          _engineRunning.value = false
-        }
+    val targetCrankRpm = when {
+      lastStarterMotorCranking -> 460f
+      kickRemainingSec > 0f -> 520f
+      else -> 0f
+    }
+    val targetRpm = when {
+      _engineRunning.value -> throttle.coerceAtLeast(800f)
+      targetCrankRpm > 0f -> targetCrankRpm
+      else -> 0f
+    }
+    currentRpm = stepRpm(currentRpm, targetRpm, dt)
 
-        val targetRpm = when {
-          _engineRunning.value && preSolve.isSparkFiring -> _throttleRpm.value.coerceAtLeast(1350f)
-          targetCrankRpm > 0f -> targetCrankRpm
-          else -> 0f
-        }
-
-        currentRpm = if (targetRpm > currentRpm) {
-          (currentRpm + (targetRpm - currentRpm) * 0.22f).coerceAtMost(targetRpm)
-        } else {
-          (currentRpm - (currentRpm - targetRpm) * 0.14f).coerceAtLeast(0f)
-        }
-        if (currentRpm < 15f && targetRpm == 0f) currentRpm = 0f
-
-        val finalSolve = MotorcycleCircuitSolver.solve(
-          components = doc.components,
-          wires = doc.wires,
-          engineRpm = currentRpm,
-          isCranking = cranking || kickRemainingSec > 0f,
-          simTimeSec = simTimeSec,
-          selectedWireId = _selectedWireId.value,
-          selectedComponentId = _selectedComponentId.value,
-        )
-
-        if (finalSolve.trippedFuseIds.isNotEmpty()) {
-          _activeDocument.update { d ->
-            d.copy(
-              components = d.components.map { c ->
-                if (finalSolve.trippedFuseIds.contains(c.id)) c.copy(fuseBlown = true) else c
-              }
-            )
-          }
-          _statusBanner.value = "Fuse blew due to overload or short circuit!"
-        }
-
-        _simSnapshot.value = finalSolve
-        delay(33L)
+    val hasDynamicTiming = currentRpm > 0f ||
+      kickRemainingSec > 0f ||
+      doc.components.any {
+        it.type == ComponentType.FLASHER_RELAY ||
+          it.type == ComponentType.HAZARD_SWITCH ||
+          it.type == ComponentType.NE555_DELAY_ON ||
+          it.type == ComponentType.NE555_DELAY_OFF
       }
+
+    solveAccumSec += dt
+    val solverInterval = (1f / clampedHz).coerceAtLeast(1f / 60f)
+    val shouldSolve = inputsChanged ||
+      abs(currentRpm - lastSolvedRpm) >= 4f ||
+      (hasDynamicTiming && solveAccumSec >= solverInterval) ||
+      solveAccumSec >= 0.12f
+
+    if (shouldSolve) {
+      solveAccumSec = 0f
+      lastSolvedDoc = doc
+      lastSolvedCompId = selComp
+      lastSolvedWireId = selWire
+      lastSolvedEStart = eStart
+      lastSolvedThrottle = throttle
+      lastSolvedRpm = currentRpm
+
+      var solve = MotorcycleCircuitSolver.solve(
+        components = doc.components,
+        wires = doc.wires,
+        engineRpm = currentRpm,
+        isCranking = lastStarterMotorCranking || kickRemainingSec > 0f,
+        simTimeSec = simTimeSec,
+        selectedWireId = selWire,
+        selectedComponentId = selComp,
+        timerTrackers = timerTrackers,
+      )
+
+      val starterMotorCranking = doc.components.any { c ->
+        (c.type == ComponentType.STARTER_MOTOR || c.type == ComponentType.STARTER_SYSTEM) &&
+          solve.componentStates[c.id]?.isEnergized == true
+      }
+
+      val prevEngineRunning = _engineRunning.value
+      val nextEngineRunning = when {
+        solve.isSparkFiring && (currentRpm > 220f || starterMotorCranking || kickRemainingSec > 0f) -> true
+        !solve.isSparkFiring -> false
+        else -> prevEngineRunning
+      }
+      if (nextEngineRunning != prevEngineRunning) {
+        _engineRunning.value = nextEngineRunning
+      }
+
+      if (starterMotorCranking != lastStarterMotorCranking) {
+        lastStarterMotorCranking = starterMotorCranking
+        solve = MotorcycleCircuitSolver.solve(
+          components = doc.components,
+          wires = doc.wires,
+          engineRpm = currentRpm,
+          isCranking = starterMotorCranking || kickRemainingSec > 0f,
+          simTimeSec = simTimeSec,
+          selectedWireId = selWire,
+          selectedComponentId = selComp,
+          timerTrackers = timerTrackers,
+        )
+      }
+
+      timerTrackers = solve.nextTimerTrackers
+
+      if (solve.trippedFuseIds.isNotEmpty()) {
+        _activeDocument.update { d ->
+          d.copy(
+            components = d.components.map { c ->
+              if (solve.trippedFuseIds.contains(c.id)) c.copy(fuseBlown = true) else c
+            }
+          )
+        }
+        _statusBanner.value = "Fuse blew due to overload or short circuit!"
+      }
+
+      if (inputsChanged || shouldEmitSnapshot(_simSnapshot.value, solve)) {
+        _simSnapshot.value = solve
+      }
+    }
+
+    return simTimeSec
+  }
+
+  private fun shouldEmitSnapshot(prev: SimulationSnapshot, next: SimulationSnapshot): Boolean {
+    if (prev.engineRpm.toInt() != next.engineRpm.toInt()) return true
+    if (prev.isCranking != next.isCranking) return true
+    if (prev.isSparkFiring != next.isSparkFiring) return true
+    if (prev.flasherPhaseOn != next.flasherPhaseOn) return true
+    if (abs(prev.batteryVoltage - next.batteryVoltage) >= 0.05f) return true
+    if (abs(prev.systemBusVoltage - next.systemBusVoltage) >= 0.05f) return true
+    if (abs(prev.totalLoadAmps - next.totalLoadAmps) >= 0.05f) return true
+    if (abs(prev.statorAcVoltage - next.statorAcVoltage) >= 0.1f) return true
+    if (prev.waveformLabel != next.waveformLabel) return true
+    if (prev.diagnostics != next.diagnostics) return true
+    if (prev.trippedFuseIds != next.trippedFuseIds) return true
+    if (prev.componentStates != next.componentStates) return true
+    if (prev.wireStates != next.wireStates) return true
+    return false
+  }
+
+  companion object {
+    /**
+     * Frame-rate-independent exponential RPM smoothing so 30Hz, 60Hz, 90Hz, and 120Hz phones
+     * accelerate and decelerate at the exact same real-world rate.
+     */
+    fun stepRpm(current: Float, target: Float, dtSec: Float): Float {
+      val dt = dtSec.coerceIn(1f / 144f, 0.05f)
+      val next = if (target > current) {
+        val alpha = 1f - exp(-7.5f * dt)
+        (current + (target - current) * alpha).coerceAtMost(target)
+      } else {
+        val alpha = 1f - exp(-4.5f * dt)
+        (current - (current - target) * alpha).coerceAtLeast(0f)
+      }
+      return if (next < 15f && target == 0f) 0f else next
     }
   }
 
@@ -340,9 +445,16 @@ class MotoWireViewModel(
             ComponentType.TOGGLE_SWITCH -> c.copy(switchClosed = !c.switchClosed)
             ComponentType.HAZARD_SWITCH -> c.copy(hazardOn = !c.hazardOn)
             ComponentType.MAIN_FUSE -> c.copy(fuseBlown = false)
-            ComponentType.CDI_UNIT -> c.copy(
-              cdiMode = if (c.cdiMode == CdiMode.AC_CDI) CdiMode.DC_CDI else CdiMode.AC_CDI
-            )
+            ComponentType.CDI_UNIT -> {
+              val modes = CdiMode.entries
+              val nextMode = modes[(modes.indexOf(c.cdiMode) + 1) % modes.size]
+              c.copy(cdiMode = nextMode)
+            }
+            ComponentType.MULTIMETER -> {
+              val modes = MultimeterMode.entries
+              val nextMode = modes[(modes.indexOf(c.multimeterMode) + 1) % modes.size]
+              c.copy(multimeterMode = nextMode)
+            }
             ComponentType.STARTER_SYSTEM -> {
               kickstart()
               c
@@ -402,6 +514,178 @@ class MotoWireViewModel(
     }
   }
 
+  fun setCdiMode(componentId: String, mode: CdiMode) {
+    pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId && c.type == ComponentType.CDI_UNIT) {
+            c.copy(cdiMode = mode)
+          } else c
+        }
+      )
+    }
+  }
+
+  fun setRegulatorType(componentId: String, regType: RegulatorType) {
+    pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId && c.type == ComponentType.REGULATOR_RECTIFIER) {
+            c.copy(regulatorType = regType)
+          } else c
+        }
+      )
+    }
+  }
+
+  fun setLightTechnology(componentId: String, tech: LightTechnology) {
+    pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId) c.copy(lightTech = tech, customWattage = null) else c
+        }
+      )
+    }
+  }
+
+  fun setLightWattage(componentId: String, watts: Int) {
+    val clamped = watts.coerceIn(1, 200)
+    pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId) c.copy(customWattage = clamped) else c
+        }
+      )
+    }
+  }
+
+  fun setFlasherType(componentId: String, flasherType: FlasherType) {
+    pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId && c.type == ComponentType.FLASHER_RELAY) {
+            c.copy(flasherType = flasherType)
+          } else c
+        }
+      )
+    }
+  }
+
+  fun setTimerDelay(componentId: String, delaySec: Float) {
+    pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId && (c.type == ComponentType.NE555_DELAY_ON || c.type == ComponentType.NE555_DELAY_OFF)) {
+            c.copy(timerDelaySec = delaySec.coerceIn(0.5f, 30f))
+          } else c
+        }
+      )
+    }
+  }
+
+  fun setMultimeterMode(componentId: String, mode: MultimeterMode) {
+    pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId && c.type == ComponentType.MULTIMETER) {
+            c.copy(multimeterMode = mode)
+          } else c
+        }
+      )
+    }
+  }
+
+  fun setGearboxMaxMode(componentId: String, mode: GearboxMaxMode) {
+    pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId && (c.type == ComponentType.TRANSMISSION_GEARBOX || c.type == ComponentType.GEAR_INDICATOR)) {
+            c.copy(
+              gearboxMaxMode = mode,
+              currentGear = c.currentGear.coerceIn(0, mode.maxGear),
+            )
+          } else c
+        }
+      )
+    }
+  }
+
+  fun shiftGearboxManual(componentId: String, delta: Int) {
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId && c.type == ComponentType.TRANSMISSION_GEARBOX) {
+            c.copy(currentGear = (c.currentGear + delta).coerceIn(0, c.gearboxMaxMode.maxGear))
+          } else c
+        }
+      )
+    }
+  }
+
+  fun triggerGearUpDownSwitch(switchId: String, direction: GearShiftPress) {
+    if (direction == GearShiftPress.NONE) return
+    viewModelScope.launch {
+      // Momentarily close UP or DOWN contact so solver evaluates wired +12V to Gearbox UP_IN / DN_IN
+      _activeDocument.update { doc ->
+        doc.copy(
+          components = doc.components.map { c ->
+            if (c.id == switchId && c.type == ComponentType.GEAR_UP_DOWN_SWITCH) {
+              c.copy(gearShiftPress = direction)
+            } else c
+          }
+        )
+      }
+
+      val curDoc = _activeDocument.value
+      val pulseSolve = MotorcycleCircuitSolver.solve(
+        components = curDoc.components,
+        wires = curDoc.wires,
+        engineRpm = currentRpm,
+        isCranking = false,
+        simTimeSec = simTimeSec,
+        timerTrackers = timerTrackers,
+      )
+
+      val targetPin = if (direction == GearShiftPress.UP) "UP_IN" else "DN_IN"
+      val delta = if (direction == GearShiftPress.UP) 1 else -1
+      var shiftedAny = false
+
+      val updatedComps = curDoc.components.map { c ->
+        if (c.type == ComponentType.TRANSMISSION_GEARBOX) {
+          val pinVoltage = pulseSolve.pinStates["${c.id}:$targetPin"]?.voltage ?: 0f
+          if (pinVoltage >= 8.0f) {
+            shiftedAny = true
+            c.copy(currentGear = (c.currentGear + delta).coerceIn(0, c.gearboxMaxMode.maxGear))
+          } else c
+        } else c
+      }
+      _activeDocument.update { it.copy(components = updatedComps) }
+
+      if (!shiftedAny && curDoc.components.any { it.type == ComponentType.TRANSMISSION_GEARBOX }) {
+        _statusBanner.value = "Wire +12V -> Switch -> Gearbox ${if (direction == GearShiftPress.UP) "UP+" else "DN+"} to shift!"
+      }
+
+      delay(200L)
+      _activeDocument.update { doc ->
+        doc.copy(
+          components = doc.components.map { c ->
+            if (c.id == switchId && c.type == ComponentType.GEAR_UP_DOWN_SWITCH) {
+              c.copy(gearShiftPress = GearShiftPress.NONE)
+            } else c
+          }
+        )
+      }
+    }
+  }
+
   fun renameComponent(componentId: String, newName: String) {
     val trimmed = newName.trim()
     if (trimmed.isEmpty()) return
@@ -418,7 +702,12 @@ class MotoWireViewModel(
   // Global & Dynamic Rider Controls
   fun kickstart() {
     kickRemainingSec = 1.6f
-    _statusBanner.value = "Kickstarting engine..."
+    val hasStator = _activeDocument.value.components.any { it.type == ComponentType.STATOR_COIL }
+    _statusBanner.value = if (hasStator) {
+      "Kickstarting engine..."
+    } else {
+      "Cranking! Add Stator + CDI + HT Coil to fire spark & run"
+    }
   }
 
   fun setEStartHeld(held: Boolean) {
@@ -426,7 +715,7 @@ class MotoWireViewModel(
   }
 
   fun setThrottleRpm(rpm: Float) {
-    _throttleRpm.value = rpm.coerceIn(1200f, 10000f)
+    _throttleRpm.value = rpm.coerceIn(800f, 12000f)
   }
 
   fun toggleAllKeys() {
@@ -521,6 +810,7 @@ class MotoWireViewModel(
     _activeDocument.value = HarnessPresets.emptyCustomHarness()
     _selectedComponentId.value = null
     _selectedWireId.value = null
+    timerTrackers = emptyMap()
     currentRpm = 0f
     kickRemainingSec = 0f
     _engineRunning.value = false
@@ -532,6 +822,7 @@ class MotoWireViewModel(
     _activeDocument.value = doc
     _selectedComponentId.value = null
     _selectedWireId.value = null
+    timerTrackers = emptyMap()
     currentRpm = 0f
     kickRemainingSec = 0f
     _engineRunning.value = false
