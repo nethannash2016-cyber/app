@@ -1,0 +1,6 @@
+{
+  "name": "MotoWire",
+  "description": "Real-time carbureted motorcycle wiring schematic editor and circuit simulator with drag-and-drop wiring, stator, CDI, regulator/rectifier, ignition, and lighting simulation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
