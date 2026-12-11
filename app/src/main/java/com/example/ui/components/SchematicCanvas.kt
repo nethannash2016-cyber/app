@@ -84,7 +84,7 @@ fun SchematicCanvas(
     var bestDist = 34f
     var best: Pair<String, String>? = null
     for (c in document.components) {
-      for (p in ComponentPinCatalog.pinsFor(c.type)) {
+      for (p in ComponentPinCatalog.pinsFor(c)) {
         if (c.id == excludeCompId && p.id == excludePinId) continue
         val (px, py) = ComponentPinCatalog.pinOffset(c, p.id)
         val d = hypot(px - worldX, py - worldY)

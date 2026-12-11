@@ -89,7 +89,6 @@ object HarnessPresets {
 
       WireConnection("w22", "acc_bus", "C", "flasher", "B_IN", WireColor.BLACK),
       WireConnection("w23", "flasher", "L_OUT", "sig_sw", "IN", WireColor.GREY),
-      WireConnection("w24", "flasher", "GND", "gnd_right", "GND", WireColor.GREEN),
       WireConnection("w25", "sig_sw", "LEFT", "sig_l", "POS", WireColor.ORANGE),
       WireConnection("w26", "sig_sw", "RIGHT", "sig_r", "POS", WireColor.LIGHT_BLUE),
       WireConnection("w27", "sig_l", "GND", "gnd_right", "GND", WireColor.GREEN),

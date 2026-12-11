@@ -85,6 +85,7 @@ import com.example.model.LightWattageCatalog
 import com.example.model.MultimeterMode
 import com.example.model.RegulatorType
 import com.example.model.SignalSwitchState
+import com.example.model.StatorType
 import com.example.model.WireColor
 import com.example.sim.DiagnosticSeverity
 import com.example.sim.SignalKind
@@ -126,6 +127,7 @@ fun OscilloscopeAndControlsDock(
   onTogglePushButtonLatchMode: (String) -> Unit,
   onSetFuseRating: (String, Int) -> Unit,
   onSetCdiMode: (String, CdiMode) -> Unit,
+  onSetStatorType: (String, StatorType) -> Unit,
   onSetRegulatorType: (String, RegulatorType) -> Unit,
   onSetLightTech: (String, LightTechnology) -> Unit,
   onSetLightWattage: (String, Int) -> Unit,
@@ -351,6 +353,25 @@ fun OscilloscopeAndControlsDock(
                 }
               }
             }
+            ComponentType.STATOR_COIL -> {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Text("STATOR:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                StatorType.entries.forEach { stType ->
+                  SelectorOptionPill(
+                    label = stType.shortLabel,
+                    selected = selectedComp.statorType == stType,
+                    accent = VoltCyan,
+                    onClick = { onSetStatorType(selectedComp.id, stType) },
+                  )
+                }
+              }
+            }
             ComponentType.REGULATOR_RECTIFIER -> {
               Row(
                 modifier = Modifier
@@ -440,7 +461,9 @@ fun OscilloscopeAndControlsDock(
                 }
               }
             }
-            ComponentType.NE555_DELAY_ON, ComponentType.NE555_DELAY_OFF -> {
+            ComponentType.NE555_DELAY_ON,
+            ComponentType.NE555_DELAY_OFF,
+            ComponentType.MONOSTABLE_TIMER -> {
               Row(
                 modifier = Modifier
                   .fillMaxWidth()
@@ -449,9 +472,10 @@ fun OscilloscopeAndControlsDock(
                 verticalAlignment = Alignment.CenterVertically,
               ) {
                 Text("DELAY:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                listOf(1f, 2f, 3f, 5f, 10f, 15f).forEach { sec ->
+                listOf(0.5f, 1f, 2f, 3f, 5f, 10f, 15f).forEach { sec ->
+                  val label = if (sec < 1f) "${sec}s" else "${sec.toInt()}s"
                   SelectorOptionPill(
-                    label = "${sec.toInt()}s",
+                    label = label,
                     selected = kotlin.math.abs(selectedComp.timerDelaySec - sec) < 0.2f,
                     accent = SparkAmber,
                     onClick = { onSetTimerDelay(selectedComp.id, sec) },

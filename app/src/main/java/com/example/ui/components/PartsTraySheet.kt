@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -28,6 +29,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -58,18 +60,21 @@ fun PartsTraySheet(
   onAddComponent: (ComponentType) -> Unit,
 ) {
   var expandedCategories by remember {
-    mutableStateOf(setOf(ComponentCategory.POWER_CHARGING))
+    mutableStateOf(emptySet<ComponentCategory>())
   }
+  val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
   val allExpanded = expandedCategories.size == ComponentCategory.entries.size
 
   ModalBottomSheet(
     onDismissRequest = onDismiss,
+    sheetState = sheetState,
     containerColor = BlueprintSurface,
     contentColor = TextPrimary,
   ) {
     Column(
       modifier = Modifier
         .fillMaxWidth()
+        .fillMaxHeight(0.76f)
         .padding(horizontal = 16.dp),
     ) {
       Row(
@@ -105,6 +110,9 @@ fun PartsTraySheet(
       Spacer(Modifier.height(10.dp))
 
       LazyColumn(
+        modifier = Modifier
+          .fillMaxWidth()
+          .weight(1f),
         contentPadding = PaddingValues(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
       ) {

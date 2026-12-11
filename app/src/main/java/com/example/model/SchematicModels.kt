@@ -9,7 +9,7 @@ enum class ComponentCategory(val title: String) {
   LIGHTING_LOADS("Lights & Loads"),
   WIRING_BUS("Ground & Splices"),
   METERS_TEST("Meters & Instruments"),
-  MISC("Misc (555, Diode & Gearbox)"),
+  MISC("Misc (Timers, Diode & Gearbox)"),
 }
 
 enum class ComponentType(
@@ -21,10 +21,10 @@ enum class ComponentType(
 ) {
   BATTERY_12V("12V Battery", "12V BATT", ComponentCategory.POWER_CHARGING, 142f, 98f),
   MAIN_FUSE("Blade Fuse", "FUSE", ComponentCategory.POWER_CHARGING, 136f, 82f),
-  STATOR_COIL("Stator & Pickup", "STATOR", ComponentCategory.POWER_CHARGING, 164f, 128f),
+  STATOR_COIL("Stator & Pickup", "STATOR", ComponentCategory.POWER_CHARGING, 168f, 146f),
   REGULATOR_RECTIFIER("Regulator / Rectifier", "REG/REC", ComponentCategory.POWER_CHARGING, 156f, 112f),
 
-  CDI_UNIT("CDI Ignition Box", "CDI", ComponentCategory.IGNITION, 164f, 136f),
+  CDI_UNIT("CDI Ignition Box", "CDI", ComponentCategory.IGNITION, 168f, 140f),
   IGNITION_COIL("HT Coil & Spark Plug", "HT COIL", ComponentCategory.IGNITION, 156f, 106f),
   STARTER_MOTOR("Starter Motor", "MTR", ComponentCategory.IGNITION, 144f, 96f),
   STARTER_SYSTEM("Starter + Solenoid", "STARTER", ComponentCategory.IGNITION, 156f, 110f),
@@ -36,7 +36,7 @@ enum class ComponentType(
   TOGGLE_SWITCH("SPST Toggle Switch", "SW", ComponentCategory.SWITCHES_CONTROLS, 136f, 86f),
   IGNITION_SWITCH("Key Ignition Switch", "KEY SW", ComponentCategory.SWITCHES_CONTROLS, 156f, 114f),
   KILL_SWITCH("Engine Kill Switch", "KILL SW", ComponentCategory.SWITCHES_CONTROLS, 140f, 88f),
-  FLASHER_RELAY("Flasher Relay", "FLASHER", ComponentCategory.SWITCHES_CONTROLS, 146f, 98f),
+  FLASHER_RELAY("2-Pin Flasher Relay", "FLASHER 2P", ComponentCategory.SWITCHES_CONTROLS, 146f, 92f),
   SIGNAL_SWITCH("Turn Signal Switch", "SIG SW", ComponentCategory.SWITCHES_CONTROLS, 148f, 102f),
   HAZARD_SWITCH("Hazard 4-Way Switch", "HAZARD", ComponentCategory.SWITCHES_CONTROLS, 148f, 102f),
   HEADLIGHT_SWITCH("Headlight Hi/Lo Sw", "BEAM SW", ComponentCategory.SWITCHES_CONTROLS, 148f, 102f),
@@ -61,6 +61,7 @@ enum class ComponentType(
   DIODE("Blocking Diode (3A)", "DIODE", ComponentCategory.MISC, 144f, 86f),
   NE555_DELAY_OFF("NE555 Delay-Off Timer", "555 OFF", ComponentCategory.MISC, 158f, 114f),
   NE555_DELAY_ON("NE555 Delay-On Timer", "555 ON", ComponentCategory.MISC, 158f, 114f),
+  MONOSTABLE_TIMER("Monostable Timer Delay", "MONO 555", ComponentCategory.MISC, 162f, 114f),
   TRANSMISSION_GEARBOX("Transmission Gearbox", "GEARBOX", ComponentCategory.MISC, 184f, 176f),
   GEAR_INDICATOR("Gear Indicator Display", "GEAR IND", ComponentCategory.MISC, 180f, 176f),
   GEAR_UP_DOWN_SWITCH("Gear Up / Down Switch", "UP/DN SW", ComponentCategory.MISC, 152f, 108f),
@@ -111,10 +112,20 @@ data class PinDefinition(
 )
 
 enum class CdiMode(val label: String, val shortLabel: String) {
-  AC_CDI("AC-CDI (Stock)", "AC-CDI"),
-  DC_CDI("DC-CDI (+12V)", "DC-CDI"),
+  FOUR_PIN_LIFAN("4-Pin Lifan CDI (AC)", "4P LIFAN"),
+  FOUR_PIN_XRM("4-Pin XRM CDI (DC)", "4P XRM"),
+  AC_CDI("5-Pin CDI (AC)", "5P CDI"),
+  SIX_PIN_AC("6-Pin AC CDI", "6P AC"),
+  DC_CDI("6-Pin DC CDI", "6P DC"),
   RACING_AC_CDI("Racing AC-CDI", "RACE AC"),
   TCI_IGNITION("TCI Inductive", "TCI 12V"),
+}
+
+enum class StatorType(val label: String, val shortLabel: String) {
+  FOUR_WIRE_HALF_WAVE("4-Wire Half-Wave (AC-CDI)", "4W HALF"),
+  FIVE_WIRE_HALF_WAVE("5-Wire Half-Wave (Yel+Wht+CDI)", "5W HALF"),
+  FOUR_WIRE_FULL_WAVE("4-Wire Full-Wave (Floating DC)", "4W FULL"),
+  FIVE_WIRE_FULL_WAVE("5-Wire Full-Wave (Floating+CDI)", "5W FULL"),
 }
 
 enum class RegulatorType(val label: String, val shortLabel: String) {
@@ -192,6 +203,7 @@ data class PlacedComponent(
   val switchClosed: Boolean = false,
   val hazardOn: Boolean = false,
   val cdiMode: CdiMode = CdiMode.AC_CDI,
+  val statorType: StatorType = StatorType.FOUR_WIRE_HALF_WAVE,
   val regulatorType: RegulatorType = RegulatorType.FULL_WAVE_SHUNT,
   val lightTech: LightTechnology = LightTechnology.BULB,
   val customWattage: Int? = null,
@@ -247,6 +259,82 @@ data class HarnessDocument(
 )
 
 object ComponentPinCatalog {
+  fun pinsFor(component: PlacedComponent): List<PinDefinition> = when (component.type) {
+    ComponentType.STATOR_COIL -> when (component.statorType) {
+      StatorType.FOUR_WIRE_HALF_WAVE -> listOf(
+        PinDefinition("AC_OUT", "AC", PinSide.RIGHT, 0.22f, WireColor.YELLOW),
+        PinDefinition("EXCITER", "EXC", PinSide.RIGHT, 0.48f, WireColor.BLACK_RED),
+        PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.74f, WireColor.BLUE_YELLOW),
+        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+      )
+      StatorType.FIVE_WIRE_HALF_WAVE -> listOf(
+        PinDefinition("AC_OUT", "YEL", PinSide.RIGHT, 0.18f, WireColor.YELLOW),
+        PinDefinition("CHARGE", "WHT", PinSide.RIGHT, 0.39f, WireColor.WHITE),
+        PinDefinition("EXCITER", "EXC", PinSide.RIGHT, 0.60f, WireColor.BLACK_RED),
+        PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.82f, WireColor.BLUE_YELLOW),
+        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+      )
+      StatorType.FOUR_WIRE_FULL_WAVE -> listOf(
+        PinDefinition("AC_OUT", "AC1", PinSide.RIGHT, 0.22f, WireColor.YELLOW),
+        PinDefinition("AC_2", "AC2", PinSide.RIGHT, 0.48f, WireColor.WHITE),
+        PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.74f, WireColor.BLUE_YELLOW),
+        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+      )
+      StatorType.FIVE_WIRE_FULL_WAVE -> listOf(
+        PinDefinition("AC_OUT", "AC1", PinSide.RIGHT, 0.18f, WireColor.YELLOW),
+        PinDefinition("AC_2", "AC2", PinSide.RIGHT, 0.39f, WireColor.WHITE),
+        PinDefinition("EXCITER", "EXC", PinSide.RIGHT, 0.60f, WireColor.BLACK_RED),
+        PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.82f, WireColor.BLUE_YELLOW),
+        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+      )
+    }
+    ComponentType.CDI_UNIT -> when (component.cdiMode) {
+      CdiMode.FOUR_PIN_LIFAN -> listOf(
+        PinDefinition("AC_PWR", "EXC", PinSide.LEFT, 0.28f, WireColor.BLACK_RED),
+        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.72f, WireColor.BLUE_YELLOW),
+        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.38f, WireColor.BLACK_YELLOW),
+        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+      )
+      CdiMode.FOUR_PIN_XRM -> listOf(
+        PinDefinition("AC_PWR", "+12V", PinSide.LEFT, 0.28f, WireColor.RED),
+        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.72f, WireColor.BLUE_YELLOW),
+        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.38f, WireColor.BLACK_YELLOW),
+        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+      )
+      CdiMode.AC_CDI, CdiMode.RACING_AC_CDI -> listOf(
+        PinDefinition("AC_PWR", "EXC", PinSide.LEFT, 0.24f, WireColor.BLACK_RED),
+        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.52f, WireColor.BLUE_YELLOW),
+        PinDefinition("KILL", "KILL", PinSide.LEFT, 0.80f, WireColor.BLACK_WHITE),
+        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
+        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+      )
+      CdiMode.TCI_IGNITION -> listOf(
+        PinDefinition("AC_PWR", "+12V", PinSide.LEFT, 0.24f, WireColor.RED),
+        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.52f, WireColor.BLUE_YELLOW),
+        PinDefinition("KILL", "KILL", PinSide.LEFT, 0.80f, WireColor.BLACK_WHITE),
+        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
+        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+      )
+      CdiMode.SIX_PIN_AC -> listOf(
+        PinDefinition("AC_PWR", "EXC", PinSide.LEFT, 0.20f, WireColor.BLACK_RED),
+        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.48f, WireColor.BLUE_YELLOW),
+        PinDefinition("KILL", "KILL", PinSide.LEFT, 0.76f, WireColor.BLACK_WHITE),
+        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
+        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.30f, WireColor.GREEN),
+        PinDefinition("GND_2", "GND2", PinSide.BOTTOM, 0.70f, WireColor.GREEN),
+      )
+      CdiMode.DC_CDI -> listOf(
+        PinDefinition("AC_PWR", "+12V", PinSide.LEFT, 0.20f, WireColor.RED),
+        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.48f, WireColor.BLUE_YELLOW),
+        PinDefinition("KILL", "KILL", PinSide.LEFT, 0.76f, WireColor.BLACK_WHITE),
+        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
+        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.30f, WireColor.GREEN),
+        PinDefinition("GND_2", "GND2", PinSide.BOTTOM, 0.70f, WireColor.GREEN),
+      )
+    }
+    else -> pinsFor(component.type)
+  }
+
   fun pinsFor(type: ComponentType): List<PinDefinition> = when (type) {
     ComponentType.STATOR_COIL -> listOf(
       PinDefinition("AC_OUT", "AC", PinSide.RIGHT, 0.22f, WireColor.YELLOW),
@@ -256,7 +344,7 @@ object ComponentPinCatalog {
     )
     ComponentType.REGULATOR_RECTIFIER -> listOf(
       PinDefinition("AC_IN", "AC", PinSide.LEFT, 0.30f, WireColor.YELLOW),
-      PinDefinition("SENSE", "SNS", PinSide.LEFT, 0.70f, WireColor.WHITE),
+      PinDefinition("SENSE", "AC2/S", PinSide.LEFT, 0.70f, WireColor.WHITE),
       PinDefinition("DC_OUT", "+14V", PinSide.RIGHT, 0.35f, WireColor.RED),
       PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
     )
@@ -326,9 +414,8 @@ object ComponentPinCatalog {
       PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
     )
     ComponentType.FLASHER_RELAY -> listOf(
-      PinDefinition("B_IN", "B+", PinSide.LEFT, 0.42f, WireColor.BLACK),
-      PinDefinition("L_OUT", "L", PinSide.RIGHT, 0.42f, WireColor.GREY),
-      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+      PinDefinition("B_IN", "B+", PinSide.LEFT, 0.50f, WireColor.BLACK),
+      PinDefinition("L_OUT", "L", PinSide.RIGHT, 0.50f, WireColor.GREY),
     )
     ComponentType.SIGNAL_SWITCH -> listOf(
       PinDefinition("IN", "IN", PinSide.LEFT, 0.50f, WireColor.GREY),
@@ -392,7 +479,9 @@ object ComponentPinCatalog {
       PinDefinition("C", "C", PinSide.RIGHT, 0.50f, WireColor.RED),
       PinDefinition("D", "D", PinSide.BOTTOM, 0.50f, WireColor.RED),
     )
-    ComponentType.NE555_DELAY_OFF, ComponentType.NE555_DELAY_ON -> listOf(
+    ComponentType.NE555_DELAY_OFF,
+    ComponentType.NE555_DELAY_ON,
+    ComponentType.MONOSTABLE_TIMER -> listOf(
       PinDefinition("VCC", "+12V", PinSide.LEFT, 0.28f, WireColor.RED),
       PinDefinition("TRIG", "TRG", PinSide.LEFT, 0.72f, WireColor.YELLOW),
       PinDefinition("OUT", "OUT", PinSide.RIGHT, 0.50f, WireColor.BLUE),
@@ -452,7 +541,7 @@ object ComponentPinCatalog {
   }
 
   fun pinOffset(component: PlacedComponent, pinId: String): Pair<Float, Float> {
-    val pin = pinsFor(component.type).firstOrNull { it.id == pinId }
+    val pin = pinsFor(component).firstOrNull { it.id == pinId }
       ?: return component.x to component.y
     val w = component.type.widthDp
     val h = component.type.heightDp

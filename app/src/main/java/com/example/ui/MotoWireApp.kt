@@ -203,6 +203,7 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         onTogglePushButtonLatchMode = viewModel::togglePushButtonLatchMode,
         onSetFuseRating = viewModel::setFuseRating,
         onSetCdiMode = viewModel::setCdiMode,
+        onSetStatorType = viewModel::setStatorType,
         onSetRegulatorType = viewModel::setRegulatorType,
         onSetLightTech = viewModel::setLightTechnology,
         onSetLightWattage = viewModel::setLightWattage,

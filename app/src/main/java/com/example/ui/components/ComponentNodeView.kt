@@ -95,7 +95,7 @@ fun ComponentNodeCard(
   val density = LocalDensity.current
   val wDp = component.type.widthDp
   val hDp = component.type.heightDp
-  val pins = ComponentPinCatalog.pinsFor(component.type)
+  val pins = ComponentPinCatalog.pinsFor(component)
 
   val borderColor = when {
     runtimeState?.isFaulted == true -> FaultCrimson
@@ -243,14 +243,36 @@ fun ComponentNodeCard(
           )
         }
         when (component.type) {
-          ComponentType.NE555_DELAY_OFF, ComponentType.NE555_DELAY_ON -> {
+          ComponentType.CDI_UNIT -> {
+            val active = runtimeState?.sparkActive == true
+            Text(
+              text = component.cdiMode.shortLabel,
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 8.sp,
+                fontWeight = FontWeight.ExtraBold,
+                fontFamily = FontFamily.Monospace,
+              ),
+              color = if (active) SparkAmberGlow else VoltCyan,
+              modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 2.dp),
+            )
+          }
+          ComponentType.NE555_DELAY_OFF,
+          ComponentType.NE555_DELAY_ON,
+          ComponentType.MONOSTABLE_TIMER -> {
             val outActive = runtimeState?.relayEnergized == true
-            val isDelayOn = component.type == ComponentType.NE555_DELAY_ON
+            val titleText = when (component.type) {
+              ComponentType.NE555_DELAY_ON -> "NE555 ON"
+              ComponentType.NE555_DELAY_OFF -> "NE555 OFF"
+              ComponentType.MONOSTABLE_TIMER -> "MONO 1-SHOT"
+              else -> "555"
+            }
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
               Text(
-                text = if (isDelayOn) "NE555 ON" else "NE555 OFF",
+                text = titleText,
                 style = MaterialTheme.typography.labelSmall.copy(
-                  fontSize = 8.sp,
+                  fontSize = 7.5.sp,
                   fontWeight = FontWeight.Bold,
                   fontFamily = FontFamily.Monospace,
                 ),
@@ -699,15 +721,29 @@ private fun DrawScope.drawComponentSymbol(
 
   when (component.type) {
     ComponentType.STATOR_COIL -> {
-      drawCircle(color = VoltCyan.copy(alpha = if (energized) 0.9f else 0.4f), radius = r, center = Offset(cx, cy), style = Stroke(2.2f))
+      val isFullWave = component.statorType == com.example.model.StatorType.FOUR_WIRE_FULL_WAVE ||
+        component.statorType == com.example.model.StatorType.FIVE_WIRE_FULL_WAVE
+      val isFiveWire = component.statorType == com.example.model.StatorType.FIVE_WIRE_HALF_WAVE ||
+        component.statorType == com.example.model.StatorType.FIVE_WIRE_FULL_WAVE
+      val ringCol = when {
+        runtimeState?.isFaulted == true -> FaultCrimson
+        energized && isFullWave -> GroundEmerald
+        energized -> VoltCyan
+        else -> VoltCyan.copy(alpha = 0.4f)
+      }
+      drawCircle(color = ringCol, radius = r, center = Offset(cx, cy), style = Stroke(2.2f))
+      if (isFullWave) {
+        drawCircle(color = SparkAmber.copy(alpha = if (energized) 0.7f else 0.35f), radius = r * 1.16f, center = Offset(cx, cy), style = Stroke(1.4f))
+      }
+      val poleCount = if (isFiveWire) 5 else 4
       val angle = if (engineRpm > 0f) (animTimeProvider() * (engineRpm / 60f) * 0.45f) % (2f * PI.toFloat()) else 0f
-      for (i in 0 until 4) {
-        val a = angle + i * (PI.toFloat() / 2f)
+      for (i in 0 until poleCount) {
+        val a = angle + i * (2f * PI.toFloat() / poleCount)
         drawLine(
           color = if (energized) SparkAmberGlow else Color(0xFF475569),
           start = Offset(cx, cy),
           end = Offset(cx + cos(a) * r * 0.85f, cy + sin(a) * r * 0.85f),
-          strokeWidth = 3f,
+          strokeWidth = 2.8f,
           cap = StrokeCap.Round,
         )
       }
@@ -1124,9 +1160,11 @@ private fun DrawScope.drawComponentSymbol(
       drawCircle(color = if (energized) SparkAmber else VoltCyan, radius = 5.5f, center = Offset(cx, cy))
     }
 
-    ComponentType.NE555_DELAY_OFF, ComponentType.NE555_DELAY_ON -> {
+    ComponentType.NE555_DELAY_OFF,
+    ComponentType.NE555_DELAY_ON,
+    ComponentType.MONOSTABLE_TIMER -> {
       val outActive = runtimeState?.relayEnergized == true
-      val bodyW = r * 2.1f
+      val bodyW = r * 2.15f
       val bodyH = r * 1.45f
       // DIP-8 IC pins on top and bottom edges of chip body
       val pinCol = if (energized) VoltCyan else Color(0xFF64748B)
@@ -1149,6 +1187,20 @@ private fun DrawScope.drawComponentSymbol(
       )
       // IC Pin-1 notch
       drawCircle(color = pinCol, radius = 2.6f, center = Offset(cx - bodyW * 0.36f, cy - bodyH * 0.28f))
+      if (component.type == ComponentType.MONOSTABLE_TIMER) {
+        // Subtle one-shot step pulse indicator on top-right corner of module
+        val px0 = cx + bodyW * 0.14f
+        val pyBase = cy - bodyH * 0.22f
+        val pulsePath = Path().apply {
+          moveTo(px0, pyBase)
+          lineTo(px0 + 4f, pyBase)
+          lineTo(px0 + 4f, pyBase - 7f)
+          lineTo(px0 + 13f, pyBase - 7f)
+          lineTo(px0 + 13f, pyBase)
+          lineTo(px0 + 17f, pyBase)
+        }
+        drawPath(pulsePath, color = if (outActive) GroundEmerald else VoltCyan.copy(alpha = 0.8f), style = Stroke(1.8f))
+      }
     }
 
     ComponentType.TRANSMISSION_GEARBOX -> {

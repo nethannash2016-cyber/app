@@ -2,6 +2,7 @@ package com.example
 
 import com.example.data.HarnessPresets
 import com.example.model.CdiMode
+import com.example.model.ComponentPinCatalog
 import com.example.model.ComponentType
 import com.example.model.FlasherType
 import com.example.model.GearShiftPress
@@ -12,6 +13,7 @@ import com.example.model.MultimeterMode
 import com.example.model.PlacedComponent
 import com.example.model.RegulatorType
 import com.example.model.SignalSwitchState
+import com.example.model.StatorType
 import com.example.model.WireColor
 import com.example.model.WireConnection
 import com.example.sim.MotorcycleCircuitSolver
@@ -210,7 +212,6 @@ class CircuitSolverTest {
     val wires = listOf(
       WireConnection("w1", "b", "NEG", "gnd", "GND", WireColor.GREEN),
       WireConnection("w2", "b", "POS", "fl", "B_IN", WireColor.RED),
-      WireConnection("w3", "fl", "GND", "gnd", "GND", WireColor.GREEN),
       WireConnection("w4", "fl", "L_OUT", "haz", "IN", WireColor.GREY),
       WireConnection("w5", "haz", "LEFT", "sigL", "POS", WireColor.ORANGE),
       WireConnection("w6", "haz", "RIGHT", "sigR", "POS", WireColor.LIGHT_BLUE),
@@ -653,5 +654,282 @@ class CircuitSolverTest {
     val killSnap = MotorcycleCircuitSolver.solve(killedComps, wires, 2400f, false, 0.1f)
     assertEquals(0f, killSnap.componentStates["tach"]?.tachRpm ?: -1f, 0.1f)
     assertEquals("0", killSnap.componentStates["tach"]?.meterPrimaryText)
+  }
+
+  @Test
+  fun `2-pin flasher relay oscillates without ground wire`() {
+    val flComp = PlacedComponent("fl", ComponentType.FLASHER_RELAY, "2-Pin Flasher", 100f, 0f)
+    val pins = ComponentPinCatalog.pinsFor(flComp)
+    assertEquals(2, pins.size)
+    assertTrue(pins.none { it.id == "GND" })
+
+    val comps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, "Batt", 0f, 0f),
+      flComp,
+      PlacedComponent("sig", ComponentType.TURN_SIGNAL_L, "Left", 250f, 0f),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, "GND", 100f, 200f),
+    )
+    val wires = listOf(
+      WireConnection("w1", "b", "NEG", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w2", "b", "POS", "fl", "B_IN", WireColor.RED),
+      WireConnection("w3", "fl", "L_OUT", "sig", "POS", WireColor.GREY),
+      WireConnection("w4", "sig", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+    val onSnap = MotorcycleCircuitSolver.solve(comps, wires, 0f, false, 0.15f)
+    val offSnap = MotorcycleCircuitSolver.solve(comps, wires, 0f, false, 0.55f)
+    assertTrue("2-pin flasher should blink ON without GND wire", onSnap.componentStates["sig"]?.flasherOn == true)
+    assertFalse("2-pin flasher should alternate OFF phase", offSnap.componentStates["sig"]?.flasherOn == true)
+  }
+
+  @Test
+  fun `cranking starter motor via starter relay or starter system does not blow parallel 15A main fuse`() {
+    // 1. Classic AC-CDI Commuter with start button pressed
+    val base = HarnessPresets.classicAcCdiCommuter()
+    val crankingComps = base.components.map {
+      if (it.id == "start_btn") it.copy(buttonPressed = true) else it
+    }
+    val snap = MotorcycleCircuitSolver.solve(crankingComps, base.wires, 420f, true, 0.1f)
+    assertTrue("Starter motor must crank", snap.componentStates["starter"]?.isEnergized == true)
+    assertFalse("15A main fuse must NOT blow when starter bypasses fuse", snap.trippedFuseIds.contains("fuse"))
+    assertTrue(
+      "Fuse current (${snap.componentStates["fuse"]?.currentAmps}) should reflect accessory+coil draw only (< 10A)",
+      (snap.componentStates["fuse"]?.currentAmps ?: 99f) < 10f,
+    )
+
+    // 2. Starter + Solenoid (STARTER_SYSTEM) with 15A fuse feeding push button trigger
+    val sysComps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, "Batt", 0f, 0f),
+      PlacedComponent("f", ComponentType.MAIN_FUSE, "15A Fuse", 100f, 0f, fuseRatingAmps = 15),
+      PlacedComponent("btn", ComponentType.PUSH_BUTTON, "Start", 200f, 0f, buttonPressed = true),
+      PlacedComponent("sys", ComponentType.STARTER_SYSTEM, "Starter+Sol", 320f, 0f),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, "GND", 150f, 200f),
+    )
+    val sysWires = listOf(
+      WireConnection("s1", "b", "NEG", "gnd", "GND", WireColor.GREEN),
+      WireConnection("s2", "b", "POS", "sys", "BAT_IN", WireColor.RED),
+      WireConnection("s3", "b", "POS", "f", "IN", WireColor.RED),
+      WireConnection("s4", "f", "OUT", "btn", "IN", WireColor.RED),
+      WireConnection("s5", "btn", "OUT", "sys", "BTN_IN", WireColor.YELLOW),
+      WireConnection("s6", "sys", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+    val sysSnap = MotorcycleCircuitSolver.solve(sysComps, sysWires, 0f, false, 0.1f)
+    assertTrue("STARTER_SYSTEM must crank when BTN_IN receives +12V", sysSnap.componentStates["sys"]?.isEnergized == true)
+    assertFalse("15A fuse feeding start button must NOT blow", sysSnap.trippedFuseIds.contains("f"))
+  }
+
+  @Test
+  fun `stator supports 4-wire half-wave, 5-wire half-wave, 4-wire full-wave, and 5-wire full-wave`() {
+    val st4h = PlacedComponent("s1", ComponentType.STATOR_COIL, x = 0f, y = 0f, statorType = StatorType.FOUR_WIRE_HALF_WAVE)
+    val st5h = PlacedComponent("s2", ComponentType.STATOR_COIL, x = 0f, y = 0f, statorType = StatorType.FIVE_WIRE_HALF_WAVE)
+    val st4f = PlacedComponent("s3", ComponentType.STATOR_COIL, x = 0f, y = 0f, statorType = StatorType.FOUR_WIRE_FULL_WAVE)
+    val st5f = PlacedComponent("s4", ComponentType.STATOR_COIL, x = 0f, y = 0f, statorType = StatorType.FIVE_WIRE_FULL_WAVE)
+
+    assertEquals(4, ComponentPinCatalog.pinsFor(st4h).size)
+    assertEquals(5, ComponentPinCatalog.pinsFor(st5h).size)
+    assertTrue(ComponentPinCatalog.pinsFor(st5h).any { it.id == "CHARGE" })
+    assertEquals(4, ComponentPinCatalog.pinsFor(st4f).size)
+    assertTrue(ComponentPinCatalog.pinsFor(st4f).none { it.id == "EXCITER" })
+    assertTrue(ComponentPinCatalog.pinsFor(st4f).any { it.id == "AC_2" })
+    assertEquals(5, ComponentPinCatalog.pinsFor(st5f).size)
+    assertTrue(ComponentPinCatalog.pinsFor(st5f).any { it.id == "AC_2" } && ComponentPinCatalog.pinsFor(st5f).any { it.id == "EXCITER" })
+
+    // 5-wire half-wave charges battery via CHARGE tap while powering AC headlight via AC_OUT
+    val hw5Comps = listOf(
+      st5h,
+      PlacedComponent("reg", ComponentType.REGULATOR_RECTIFIER, x = 200f, y = 0f, regulatorType = RegulatorType.HALF_WAVE_AC),
+      PlacedComponent("b", ComponentType.BATTERY_12V, x = 400f, y = 0f),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, x = 200f, y = 200f),
+    )
+    val hw5Wires = listOf(
+      WireConnection("w1", "s2", "CHARGE", "reg", "AC_IN", WireColor.WHITE),
+      WireConnection("w2", "s2", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w3", "reg", "DC_OUT", "b", "POS", WireColor.RED),
+      WireConnection("w4", "reg", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w5", "b", "NEG", "gnd", "GND", WireColor.GREEN),
+    )
+    val hw5Snap = MotorcycleCircuitSolver.solve(hw5Comps, hw5Wires, 3000f, false, 0.1f)
+    assertTrue("5-wire half-wave stator must charge battery", hw5Snap.chargingAmps > 0.5f)
+
+    // 4-wire full-wave floating stator + Full-Wave regulator charges stronger than 5-wire half-wave
+    val fw4Comps = listOf(
+      st4f,
+      PlacedComponent("reg", ComponentType.REGULATOR_RECTIFIER, x = 200f, y = 0f, regulatorType = RegulatorType.FULL_WAVE_SHUNT),
+      PlacedComponent("b", ComponentType.BATTERY_12V, x = 400f, y = 0f),
+      PlacedComponent("mm", ComponentType.MULTIMETER, x = 200f, y = 160f, multimeterMode = MultimeterMode.RESISTANCE),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, x = 200f, y = 320f),
+    )
+    val fw4Wires = listOf(
+      WireConnection("w1", "s3", "AC_OUT", "reg", "AC_IN", WireColor.YELLOW),
+      WireConnection("w2", "s3", "AC_2", "reg", "SENSE", WireColor.WHITE),
+      WireConnection("w3", "reg", "DC_OUT", "b", "POS", WireColor.RED),
+      WireConnection("w4", "reg", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w5", "b", "NEG", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w6", "mm", "POS", "s3", "AC_OUT", WireColor.YELLOW),
+      WireConnection("w7", "mm", "COM", "s3", "AC_2", WireColor.WHITE),
+    )
+    val fw4Snap = MotorcycleCircuitSolver.solve(fw4Comps, fw4Wires, 3000f, false, 0.1f)
+    assertTrue(
+      "Full-wave stator + shunt reg (${fw4Snap.chargingAmps}A) must charge faster than half-wave (${hw5Snap.chargingAmps}A)",
+      fw4Snap.chargingAmps > hw5Snap.chargingAmps,
+    )
+    assertEquals("1.3 Ω", fw4Snap.componentStates["mm"]?.meterPrimaryText)
+
+    // 5-wire full-wave stator also drives AC-CDI spark while charging full-wave
+    val fw5Comps = listOf(
+      st5f,
+      PlacedComponent("cdi", ComponentType.CDI_UNIT, x = 200f, y = 0f, cdiMode = CdiMode.AC_CDI),
+      PlacedComponent("coil", ComponentType.IGNITION_COIL, x = 400f, y = 0f),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, x = 200f, y = 200f),
+    )
+    val fw5Wires = listOf(
+      WireConnection("a1", "s4", "EXCITER", "cdi", "AC_PWR", WireColor.BLACK_RED),
+      WireConnection("a2", "s4", "PICKUP", "cdi", "PICKUP", WireColor.BLUE_YELLOW),
+      WireConnection("a3", "s4", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("a4", "cdi", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("a5", "cdi", "COIL_OUT", "coil", "PRIMARY", WireColor.BLACK_YELLOW),
+      WireConnection("a6", "coil", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+    val fw5Snap = MotorcycleCircuitSolver.solve(fw5Comps, fw5Wires, 1800f, false, 0.1f)
+    assertTrue("5-wire full-wave stator with exciter must fire AC-CDI spark", fw5Snap.isSparkFiring)
+  }
+
+  @Test
+  fun `monostable timer delay module fires fixed one-shot pulse and does not retrigger while held`() {
+    val comps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, "Batt", 0f, 0f),
+      PlacedComponent("sw", ComponentType.TOGGLE_SWITCH, "Trig", 100f, 0f, switchClosed = false),
+      PlacedComponent("mono", ComponentType.MONOSTABLE_TIMER, "Mono 555", 220f, 0f, timerDelaySec = 2.0f),
+      PlacedComponent("horn", ComponentType.HORN, "Load", 380f, 0f),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, "GND", 220f, 200f),
+    )
+    val wires = listOf(
+      WireConnection("w1", "b", "NEG", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w2", "b", "POS", "mono", "VCC", WireColor.RED),
+      WireConnection("w3", "b", "POS", "sw", "IN", WireColor.RED),
+      WireConnection("w4", "sw", "OUT", "mono", "TRIG", WireColor.YELLOW),
+      WireConnection("w5", "mono", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w6", "mono", "OUT", "horn", "IN", WireColor.BLUE),
+      WireConnection("w7", "horn", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+
+    // Idle before trigger
+    val idleSnap = MotorcycleCircuitSolver.solve(comps, wires, 0f, false, 0.5f)
+    assertFalse(idleSnap.componentStates["horn"]?.isEnergized == true)
+
+    // Rising edge on TRIG starts 2.0s one-shot pulse immediately
+    val trigHighComps = comps.map { if (it.id == "sw") it.copy(switchClosed = true) else it }
+    val tEdge = MotorcycleCircuitSolver.solve(trigHighComps, wires, 0f, false, 1.0f, timerTrackers = idleSnap.nextTimerTrackers)
+    assertTrue("Monostable OUT must turn ON at trigger edge", tEdge.componentStates["horn"]?.isEnergized == true)
+
+    // Release TRIG early at t=1.4s -> output stays ON for remainder of 2.0s pulse
+    val tHold = MotorcycleCircuitSolver.solve(comps, wires, 0f, false, 1.4f, timerTrackers = tEdge.nextTimerTrackers)
+    assertTrue("Monostable OUT must stay ON after brief trigger release", tHold.componentStates["horn"]?.isEnergized == true)
+
+    // At t=3.2s (> 1.0 + 2.0) pulse ends
+    val tDone = MotorcycleCircuitSolver.solve(comps, wires, 0f, false, 3.2f, timerTrackers = tHold.nextTimerTrackers)
+    assertFalse("Monostable OUT must turn OFF once 2.0s elapsed", tDone.componentStates["horn"]?.isEnergized == true)
+
+    // Holding TRIG continuously HIGH across the pulse end must NOT retrigger a second pulse
+    val tHeldStart = MotorcycleCircuitSolver.solve(trigHighComps, wires, 0f, false, 4.0f, timerTrackers = tDone.nextTimerTrackers)
+    assertTrue("New rising edge after LOW should start fresh pulse", tHeldStart.componentStates["horn"]?.isEnergized == true)
+    val tHeldExpired = MotorcycleCircuitSolver.solve(trigHighComps, wires, 0f, false, 6.5f, timerTrackers = tHeldStart.nextTimerTrackers)
+    assertFalse("Monostable must stay OFF after delay even if TRIG stays held HIGH", tHeldExpired.componentStates["horn"]?.isEnergized == true)
+  }
+
+  @Test
+  fun `cdi supports 4-pin lifan ac, 4-pin xrm dc, 5-pin ac, 6-pin ac, and 6-pin dc variants`() {
+    val cdi4Lifan = PlacedComponent("c1", ComponentType.CDI_UNIT, x = 0f, y = 0f, cdiMode = CdiMode.FOUR_PIN_LIFAN)
+    val cdi4Xrm = PlacedComponent("c2", ComponentType.CDI_UNIT, x = 0f, y = 0f, cdiMode = CdiMode.FOUR_PIN_XRM)
+    val cdi5 = PlacedComponent("c3", ComponentType.CDI_UNIT, x = 0f, y = 0f, cdiMode = CdiMode.AC_CDI)
+    val cdi6Ac = PlacedComponent("c4", ComponentType.CDI_UNIT, x = 0f, y = 0f, cdiMode = CdiMode.SIX_PIN_AC)
+    val cdi6Dc = PlacedComponent("c5", ComponentType.CDI_UNIT, x = 0f, y = 0f, cdiMode = CdiMode.DC_CDI)
+
+    assertEquals(4, ComponentPinCatalog.pinsFor(cdi4Lifan).size)
+    assertEquals(4, ComponentPinCatalog.pinsFor(cdi4Xrm).size)
+    assertEquals(5, ComponentPinCatalog.pinsFor(cdi5).size)
+    assertEquals(6, ComponentPinCatalog.pinsFor(cdi6Ac).size)
+    assertEquals(6, ComponentPinCatalog.pinsFor(cdi6Dc).size)
+    assertTrue(ComponentPinCatalog.pinsFor(cdi4Lifan).none { it.id == "KILL" })
+    assertTrue(ComponentPinCatalog.pinsFor(cdi4Xrm).none { it.id == "KILL" })
+    assertTrue(ComponentPinCatalog.pinsFor(cdi6Ac).any { it.id == "GND_2" })
+    assertTrue(ComponentPinCatalog.pinsFor(cdi6Dc).any { it.id == "GND_2" })
+
+    // 1. 4-Pin Lifan AC-CDI sparks from stator exciter and dies when exciter is grounded by kill switch
+    val lifanComps = listOf(
+      PlacedComponent("st", ComponentType.STATOR_COIL, x = 0f, y = 0f),
+      cdi4Lifan,
+      PlacedComponent("kill", ComponentType.KILL_SWITCH, x = 120f, y = 120f, killSwitchRun = true),
+      PlacedComponent("coil", ComponentType.IGNITION_COIL, x = 250f, y = 0f),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, x = 120f, y = 240f),
+    )
+    val lifanWires = listOf(
+      WireConnection("w1", "st", "EXCITER", "c1", "AC_PWR", WireColor.BLACK_RED),
+      WireConnection("w2", "st", "PICKUP", "c1", "PICKUP", WireColor.BLUE_YELLOW),
+      WireConnection("w3", "st", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w4", "c1", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w5", "c1", "COIL_OUT", "coil", "PRIMARY", WireColor.BLACK_YELLOW),
+      WireConnection("w6", "coil", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w7", "kill", "CDI_KILL", "c1", "AC_PWR", WireColor.BLACK_WHITE),
+      WireConnection("w8", "kill", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+    val lifanRun = MotorcycleCircuitSolver.solve(lifanComps, lifanWires, 1800f, false, 0.1f)
+    assertTrue("4-pin Lifan AC CDI must spark", lifanRun.isSparkFiring)
+    val lifanKilled = MotorcycleCircuitSolver.solve(
+      lifanComps.map { if (it.id == "kill") it.copy(killSwitchRun = false) else it },
+      lifanWires,
+      1800f,
+      false,
+      0.1f,
+    )
+    assertFalse("Grounding 4-pin Lifan exciter via kill switch must stop spark", lifanKilled.isSparkFiring)
+
+    // 2. 4-Pin XRM DC-CDI sparks from +12V battery without stator exciter
+    val xrmComps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, x = 0f, y = 0f),
+      PlacedComponent("st", ComponentType.STATOR_COIL, x = 0f, y = 160f, statorType = StatorType.FOUR_WIRE_FULL_WAVE),
+      cdi4Xrm,
+      PlacedComponent("coil", ComponentType.IGNITION_COIL, x = 260f, y = 0f),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, x = 120f, y = 260f),
+    )
+    val xrmWires = listOf(
+      WireConnection("x1", "b", "NEG", "gnd", "GND", WireColor.GREEN),
+      WireConnection("x2", "b", "POS", "c2", "AC_PWR", WireColor.RED),
+      WireConnection("x3", "st", "PICKUP", "c2", "PICKUP", WireColor.BLUE_YELLOW),
+      WireConnection("x4", "st", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("x5", "c2", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("x6", "c2", "COIL_OUT", "coil", "PRIMARY", WireColor.BLACK_YELLOW),
+      WireConnection("x7", "coil", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+    val xrmSnap = MotorcycleCircuitSolver.solve(xrmComps, xrmWires, 1600f, false, 0.1f)
+    assertTrue("4-pin XRM DC CDI must spark from +12V battery", xrmSnap.isSparkFiring)
+
+    // 3. 6-Pin AC CDI sparks via secondary ground pin GND_2 and stops when KILL is grounded
+    val sixAcComps = listOf(
+      PlacedComponent("st", ComponentType.STATOR_COIL, x = 0f, y = 0f),
+      cdi6Ac,
+      PlacedComponent("kill", ComponentType.KILL_SWITCH, x = 120f, y = 160f, killSwitchRun = true),
+      PlacedComponent("coil", ComponentType.IGNITION_COIL, x = 260f, y = 0f),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, x = 120f, y = 280f),
+    )
+    val sixAcWires = listOf(
+      WireConnection("a1", "st", "EXCITER", "c4", "AC_PWR", WireColor.BLACK_RED),
+      WireConnection("a2", "st", "PICKUP", "c4", "PICKUP", WireColor.BLUE_YELLOW),
+      WireConnection("a3", "st", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("a4", "c4", "GND_2", "gnd", "GND", WireColor.GREEN),
+      WireConnection("a5", "c4", "COIL_OUT", "coil", "PRIMARY", WireColor.BLACK_YELLOW),
+      WireConnection("a6", "coil", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("a7", "kill", "CDI_KILL", "c4", "KILL", WireColor.BLACK_WHITE),
+      WireConnection("a8", "kill", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+    val sixAcRun = MotorcycleCircuitSolver.solve(sixAcComps, sixAcWires, 1800f, false, 0.1f)
+    assertTrue("6-pin AC CDI must spark when grounded on GND_2", sixAcRun.isSparkFiring)
+    val sixAcKilled = MotorcycleCircuitSolver.solve(
+      sixAcComps.map { if (it.id == "kill") it.copy(killSwitchRun = false) else it },
+      sixAcWires,
+      1800f,
+      false,
+      0.1f,
+    )
+    assertFalse("6-pin AC CDI KILL pin must suppress spark", sixAcKilled.isSparkFiring)
   }
 }

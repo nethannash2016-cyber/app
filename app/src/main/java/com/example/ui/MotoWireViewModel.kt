@@ -18,6 +18,7 @@ import com.example.model.MultimeterMode
 import com.example.model.PlacedComponent
 import com.example.model.RegulatorType
 import com.example.model.SignalSwitchState
+import com.example.model.StatorType
 import com.example.model.WireColor
 import com.example.model.WireConnection
 import com.example.sim.MotorcycleCircuitSolver
@@ -162,7 +163,8 @@ class MotoWireViewModel(
         it.type == ComponentType.FLASHER_RELAY ||
           it.type == ComponentType.HAZARD_SWITCH ||
           it.type == ComponentType.NE555_DELAY_ON ||
-          it.type == ComponentType.NE555_DELAY_OFF
+          it.type == ComponentType.NE555_DELAY_OFF ||
+          it.type == ComponentType.MONOSTABLE_TIMER
       }
 
     solveAccumSec += dt
@@ -377,7 +379,7 @@ class MotoWireViewModel(
     pushUndo()
     val fromComp = _activeDocument.value.components.firstOrNull { it.id == fromCompId }
     val recColor = fromComp?.let { comp ->
-      ComponentPinCatalog.pinsFor(comp.type).firstOrNull { it.id == fromPinId }?.recommendedColor
+      ComponentPinCatalog.pinsFor(comp).firstOrNull { it.id == fromPinId }?.recommendedColor
     } ?: WireColor.RED
 
     val finalColor = _wireColorChoice.value ?: recColor
@@ -464,6 +466,20 @@ class MotoWireViewModel(
         }
       )
     }
+    if (target.type == ComponentType.CDI_UNIT) {
+      val updatedComp = _activeDocument.value.components.firstOrNull { it.id == componentId }
+      if (updatedComp != null) {
+        val validPins = ComponentPinCatalog.pinsFor(updatedComp).map { it.id }.toSet()
+        _activeDocument.update { doc ->
+          doc.copy(
+            wires = doc.wires.filter { w ->
+              (w.fromComponentId != componentId || w.fromPinId in validPins) &&
+                (w.toComponentId != componentId || w.toPinId in validPins)
+            }
+          )
+        }
+      }
+    }
     if (target.type == ComponentType.MAIN_FUSE && target.fuseBlown) {
       _statusBanner.value = "${target.fuseRatingAmps}A Fuse replaced"
     }
@@ -517,12 +533,43 @@ class MotoWireViewModel(
   fun setCdiMode(componentId: String, mode: CdiMode) {
     pushUndo()
     _activeDocument.update { doc ->
+      val updatedComp = doc.components.firstOrNull { it.id == componentId && it.type == ComponentType.CDI_UNIT }
+        ?.copy(cdiMode = mode)
+      val validPins = updatedComp?.let { comp ->
+        ComponentPinCatalog.pinsFor(comp).map { it.id }.toSet()
+      } ?: emptySet()
       doc.copy(
         components = doc.components.map { c ->
           if (c.id == componentId && c.type == ComponentType.CDI_UNIT) {
             c.copy(cdiMode = mode)
           } else c
-        }
+        },
+        wires = if (updatedComp == null) doc.wires else doc.wires.filter { w ->
+          val fromValid = w.fromComponentId != componentId || w.fromPinId in validPins
+          val toValid = w.toComponentId != componentId || w.toPinId in validPins
+          fromValid && toValid
+        },
+      )
+    }
+  }
+
+  fun setStatorType(componentId: String, statorType: StatorType) {
+    pushUndo()
+    _activeDocument.update { doc ->
+      val updatedComp = doc.components.firstOrNull { it.id == componentId && it.type == ComponentType.STATOR_COIL }
+        ?.copy(statorType = statorType)
+      val validPins = updatedComp?.let { comp ->
+        ComponentPinCatalog.pinsFor(comp).map { it.id }.toSet()
+      } ?: emptySet()
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId && c.type == ComponentType.STATOR_COIL) c.copy(statorType = statorType) else c
+        },
+        wires = if (updatedComp == null) doc.wires else doc.wires.filter { w ->
+          val fromValid = w.fromComponentId != componentId || w.fromPinId in validPins
+          val toValid = w.toComponentId != componentId || w.toPinId in validPins
+          fromValid && toValid
+        },
       )
     }
   }
@@ -581,7 +628,12 @@ class MotoWireViewModel(
     _activeDocument.update { doc ->
       doc.copy(
         components = doc.components.map { c ->
-          if (c.id == componentId && (c.type == ComponentType.NE555_DELAY_ON || c.type == ComponentType.NE555_DELAY_OFF)) {
+          if (c.id == componentId && (
+              c.type == ComponentType.NE555_DELAY_ON ||
+                c.type == ComponentType.NE555_DELAY_OFF ||
+                c.type == ComponentType.MONOSTABLE_TIMER
+              )
+          ) {
             c.copy(timerDelaySec = delaySec.coerceIn(0.5f, 30f))
           } else c
         }

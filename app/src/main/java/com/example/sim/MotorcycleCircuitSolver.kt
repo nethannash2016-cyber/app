@@ -12,6 +12,7 @@ import com.example.model.MultimeterMode
 import com.example.model.PlacedComponent
 import com.example.model.RegulatorType
 import com.example.model.SignalSwitchState
+import com.example.model.StatorType
 import com.example.model.WireConnection
 import java.util.PriorityQueue
 import kotlin.math.PI
@@ -45,11 +46,15 @@ object MotorcycleCircuitSolver {
     lateinit var statorAcRoots: HashSet<String>
     lateinit var statorExciterRoots: HashSet<String>
     lateinit var statorPickupRoots: HashSet<String>
+    lateinit var statorFullWaveLegsByComp: HashMap<String, Pair<String, String>>
+    lateinit var statorFloatingShortIds: HashSet<String>
+    lateinit var statorSingleLegWarnIds: HashSet<String>
     lateinit var dcNetVoltages: HashMap<String, Float>
     lateinit var batterySourceRoots: HashMap<String, Float>
     lateinit var regSourceRoots: HashMap<String, Float>
     lateinit var shortRoots: HashSet<String>
     lateinit var regOvervoltageIds: HashSet<String>
+    lateinit var halfWaveRegOnFullWaveStatorIds: HashSet<String>
     lateinit var acLimitedRoots: HashSet<String>
     var maxRegChargeEfficiency = 1.0f
 
@@ -74,7 +79,7 @@ object MotorcycleCircuitSolver {
       }
 
       for (c in components) {
-        for (p in ComponentPinCatalog.pinsFor(c.type)) {
+        for (p in ComponentPinCatalog.pinsFor(c)) {
           ensure(pinKey(c.id, p.id))
         }
       }
@@ -159,7 +164,9 @@ object MotorcycleCircuitSolver {
               union(pinKey(c.id, "IN"), pinKey(c.id, "OUT"))
             }
           }
-          ComponentType.NE555_DELAY_OFF, ComponentType.NE555_DELAY_ON -> {
+          ComponentType.NE555_DELAY_OFF,
+          ComponentType.NE555_DELAY_ON,
+          ComponentType.MONOSTABLE_TIMER -> {
             if (activeTimers.contains(c.id)) {
               union(pinKey(c.id, "VCC"), pinKey(c.id, "OUT"))
             }
@@ -215,11 +222,51 @@ object MotorcycleCircuitSolver {
       statorAcRoots = HashSet()
       statorExciterRoots = HashSet()
       statorPickupRoots = HashSet()
+      statorFullWaveLegsByComp = HashMap()
+      statorFloatingShortIds = HashSet()
+      statorSingleLegWarnIds = HashSet()
+
       for (c in components) {
-        if (c.type == ComponentType.STATOR_COIL && engineRpm > 50f && groundRoots.contains(find(pinKey(c.id, "GND")))) {
-          statorAcRoots.add(find(pinKey(c.id, "AC_OUT")))
-          statorExciterRoots.add(find(pinKey(c.id, "EXCITER")))
-          statorPickupRoots.add(find(pinKey(c.id, "PICKUP")))
+        if (c.type != ComponentType.STATOR_COIL || engineRpm <= 50f) continue
+        val gndOk = groundRoots.contains(find(pinKey(c.id, "GND")))
+        when (c.statorType) {
+          StatorType.FOUR_WIRE_HALF_WAVE -> {
+            if (gndOk) {
+              statorAcRoots.add(find(pinKey(c.id, "AC_OUT")))
+              statorExciterRoots.add(find(pinKey(c.id, "EXCITER")))
+              statorPickupRoots.add(find(pinKey(c.id, "PICKUP")))
+            }
+          }
+          StatorType.FIVE_WIRE_HALF_WAVE -> {
+            if (gndOk) {
+              statorAcRoots.add(find(pinKey(c.id, "AC_OUT")))
+              statorAcRoots.add(find(pinKey(c.id, "CHARGE")))
+              statorExciterRoots.add(find(pinKey(c.id, "EXCITER")))
+              statorPickupRoots.add(find(pinKey(c.id, "PICKUP")))
+            }
+          }
+          StatorType.FOUR_WIRE_FULL_WAVE, StatorType.FIVE_WIRE_FULL_WAVE -> {
+            val ac1 = find(pinKey(c.id, "AC_OUT"))
+            val ac2 = find(pinKey(c.id, "AC_2"))
+            val ac1Gnd = groundRoots.contains(ac1)
+            val ac2Gnd = groundRoots.contains(ac2)
+            if (ac1Gnd && ac2Gnd) {
+              statorFloatingShortIds.add(c.id)
+            } else {
+              if (ac1Gnd || ac2Gnd) statorSingleLegWarnIds.add(c.id)
+              if (!ac1Gnd) statorAcRoots.add(ac1)
+              if (!ac2Gnd) statorAcRoots.add(ac2)
+              if (!ac1Gnd && !ac2Gnd && ac1 != ac2) {
+                statorFullWaveLegsByComp[c.id] = ac1 to ac2
+              }
+            }
+            if (gndOk) {
+              statorPickupRoots.add(find(pinKey(c.id, "PICKUP")))
+              if (c.statorType == StatorType.FIVE_WIRE_FULL_WAVE) {
+                statorExciterRoots.add(find(pinKey(c.id, "EXCITER")))
+              }
+            }
+          }
         }
       }
 
@@ -227,6 +274,7 @@ object MotorcycleCircuitSolver {
       regSourceRoots = HashMap()
       shortRoots = HashSet()
       regOvervoltageIds = HashSet()
+      halfWaveRegOnFullWaveStatorIds = HashSet()
       acLimitedRoots = HashSet()
       maxRegChargeEfficiency = 1.0f
 
@@ -250,6 +298,9 @@ object MotorcycleCircuitSolver {
           val acRoot = find(pinKey(c.id, "AC_IN"))
           val senseRoot = find(pinKey(c.id, "SENSE"))
           val acConnected = statorAcRoots.contains(acRoot) || statorAcRoots.contains(senseRoot)
+          val isFullWaveStatorFed = statorFullWaveLegsByComp.values.any { (a1, a2) ->
+            (acRoot == a1 && senseRoot == a2) || (acRoot == a2 && senseRoot == a1)
+          }
           val regGrounded = groundRoots.contains(find(pinKey(c.id, "GND")))
           val dcRoot = find(pinKey(c.id, "DC_OUT"))
           if (acConnected && engineRpm > 50f) {
@@ -262,19 +313,28 @@ object MotorcycleCircuitSolver {
                 }
                 RegulatorType.HALF_WAVE_AC -> {
                   val regV = min(13.8f, 11.7f + (engineRpm / 2800f) * 2.1f).coerceAtLeast(12.0f)
-                  maxRegChargeEfficiency = max(maxRegChargeEfficiency, 0.55f)
+                  maxRegChargeEfficiency = max(maxRegChargeEfficiency, if (isFullWaveStatorFed) 0.70f else 0.55f)
+                  if (isFullWaveStatorFed) halfWaveRegOnFullWaveStatorIds.add(c.id)
                   if (groundRoots.contains(dcRoot)) shortRoots.add(dcRoot)
                   else regSourceRoots[dcRoot] = max(regSourceRoots[dcRoot] ?: 0f, regV)
                 }
                 RegulatorType.FULL_WAVE_SHUNT -> {
-                  val regV = min(14.3f, 11.8f + (engineRpm / 2200f) * 2.5f).coerceAtLeast(12.2f)
-                  maxRegChargeEfficiency = max(maxRegChargeEfficiency, 1.0f)
+                  val regV = if (isFullWaveStatorFed) {
+                    min(14.35f, 12.1f + (engineRpm / 1900f) * 2.25f).coerceAtLeast(12.4f)
+                  } else {
+                    min(14.15f, 11.75f + (engineRpm / 2250f) * 2.4f).coerceAtLeast(12.15f)
+                  }
+                  maxRegChargeEfficiency = max(maxRegChargeEfficiency, if (isFullWaveStatorFed) 1.30f else 1.0f)
                   if (groundRoots.contains(dcRoot)) shortRoots.add(dcRoot)
                   else regSourceRoots[dcRoot] = max(regSourceRoots[dcRoot] ?: 0f, regV)
                 }
                 RegulatorType.MOSFET_SERIES -> {
-                  val regV = min(14.4f, 12.6f + (engineRpm / 1600f) * 1.8f).coerceAtLeast(12.6f)
-                  maxRegChargeEfficiency = max(maxRegChargeEfficiency, 1.25f)
+                  val regV = if (isFullWaveStatorFed) {
+                    min(14.45f, 12.8f + (engineRpm / 1450f) * 1.65f).coerceAtLeast(12.8f)
+                  } else {
+                    min(14.35f, 12.5f + (engineRpm / 1650f) * 1.85f).coerceAtLeast(12.5f)
+                  }
+                  maxRegChargeEfficiency = max(maxRegChargeEfficiency, if (isFullWaveStatorFed) 1.50f else 1.25f)
                   if (groundRoots.contains(dcRoot)) shortRoots.add(dcRoot)
                   else regSourceRoots[dcRoot] = max(regSourceRoots[dcRoot] ?: 0f, regV)
                 }
@@ -369,7 +429,10 @@ object MotorcycleCircuitSolver {
           val g86 = groundRoots.contains(r86)
           val energized = (v85 >= 8.0f && g86) || (v86 >= 8.0f && g85)
           if (energized) nextRelays.add(c.id)
-        } else if (c.type == ComponentType.NE555_DELAY_ON || c.type == ComponentType.NE555_DELAY_OFF) {
+        } else if (c.type == ComponentType.NE555_DELAY_ON ||
+          c.type == ComponentType.NE555_DELAY_OFF ||
+          c.type == ComponentType.MONOSTABLE_TIMER
+        ) {
           val vccV = dcNetVoltages[findRoot(pinKey(c.id, "VCC"))] ?: 0f
           val gndOk = groundRoots.contains(findRoot(pinKey(c.id, "GND")))
           val trigV = dcNetVoltages[findRoot(pinKey(c.id, "TRIG"))] ?: 0f
@@ -377,31 +440,61 @@ object MotorcycleCircuitSolver {
           val trigHigh = vccOk && trigV >= 6.0f
           val prev = timerTrackers[c.id] ?: TimerTrackState()
 
-          if (c.type == ComponentType.NE555_DELAY_ON) {
-            if (!vccOk || !trigHigh) {
-              computedTrackers[c.id] = TimerTrackState(prevTrigHigh = false, edgeTimeSec = simTimeSec, hasTriggered = false)
-            } else {
-              val startSec = if (!prev.prevTrigHigh) simTimeSec else prev.edgeTimeSec
-              val elapsed = (simTimeSec - startSec).coerceAtLeast(0f)
-              val outOn = elapsed >= c.timerDelaySec
-              if (outOn) nextTimers.add(c.id)
-              computedTrackers[c.id] = TimerTrackState(prevTrigHigh = true, edgeTimeSec = startSec, hasTriggered = outOn)
+          when (c.type) {
+            ComponentType.NE555_DELAY_ON -> {
+              if (!vccOk || !trigHigh) {
+                computedTrackers[c.id] = TimerTrackState(prevTrigHigh = false, edgeTimeSec = simTimeSec, hasTriggered = false)
+              } else {
+                val startSec = if (!prev.prevTrigHigh) simTimeSec else prev.edgeTimeSec
+                val elapsed = (simTimeSec - startSec).coerceAtLeast(0f)
+                val outOn = elapsed >= c.timerDelaySec
+                if (outOn) nextTimers.add(c.id)
+                computedTrackers[c.id] = TimerTrackState(prevTrigHigh = true, edgeTimeSec = startSec, hasTriggered = outOn)
+              }
             }
-          } else {
-            // NE555_DELAY_OFF
-            if (!vccOk) {
-              computedTrackers[c.id] = TimerTrackState(prevTrigHigh = false, edgeTimeSec = -1000f, hasTriggered = false)
-            } else if (trigHigh) {
-              nextTimers.add(c.id)
-              computedTrackers[c.id] = TimerTrackState(prevTrigHigh = true, edgeTimeSec = simTimeSec, hasTriggered = true)
-            } else {
-              val edgeSec = if (prev.prevTrigHigh) simTimeSec else prev.edgeTimeSec
-              val hadTrig = if (prev.prevTrigHigh) true else prev.hasTriggered
-              val elapsed = (simTimeSec - edgeSec).coerceAtLeast(0f)
-              val outOn = hadTrig && elapsed < c.timerDelaySec
-              if (outOn) nextTimers.add(c.id)
-              computedTrackers[c.id] = TimerTrackState(prevTrigHigh = false, edgeTimeSec = edgeSec, hasTriggered = outOn)
+            ComponentType.NE555_DELAY_OFF -> {
+              if (!vccOk) {
+                computedTrackers[c.id] = TimerTrackState(prevTrigHigh = false, edgeTimeSec = -1000f, hasTriggered = false)
+              } else if (trigHigh) {
+                nextTimers.add(c.id)
+                computedTrackers[c.id] = TimerTrackState(prevTrigHigh = true, edgeTimeSec = simTimeSec, hasTriggered = true)
+              } else {
+                val edgeSec = if (prev.prevTrigHigh) simTimeSec else prev.edgeTimeSec
+                val hadTrig = if (prev.prevTrigHigh) true else prev.hasTriggered
+                val elapsed = (simTimeSec - edgeSec).coerceAtLeast(0f)
+                val outOn = hadTrig && elapsed < c.timerDelaySec
+                if (outOn) nextTimers.add(c.id)
+                computedTrackers[c.id] = TimerTrackState(prevTrigHigh = false, edgeTimeSec = edgeSec, hasTriggered = outOn)
+              }
             }
+            ComponentType.MONOSTABLE_TIMER -> {
+              if (!vccOk) {
+                computedTrackers[c.id] = TimerTrackState(prevTrigHigh = false, edgeTimeSec = -1000f, hasTriggered = false)
+              } else if (prev.hasTriggered) {
+                val elapsed = (simTimeSec - prev.edgeTimeSec).coerceAtLeast(0f)
+                val pulseOn = elapsed < c.timerDelaySec
+                if (pulseOn) nextTimers.add(c.id)
+                computedTrackers[c.id] = TimerTrackState(
+                  prevTrigHigh = trigHigh,
+                  edgeTimeSec = prev.edgeTimeSec,
+                  hasTriggered = pulseOn,
+                )
+              } else if (trigHigh && !prev.prevTrigHigh) {
+                nextTimers.add(c.id)
+                computedTrackers[c.id] = TimerTrackState(
+                  prevTrigHigh = true,
+                  edgeTimeSec = simTimeSec,
+                  hasTriggered = true,
+                )
+              } else {
+                computedTrackers[c.id] = TimerTrackState(
+                  prevTrigHigh = trigHigh,
+                  edgeTimeSec = -1000f,
+                  hasTriggered = false,
+                )
+              }
+            }
+            else -> Unit
           }
         }
       }
@@ -448,9 +541,35 @@ object MotorcycleCircuitSolver {
           )
         )
       }
+      if (statorFloatingShortIds.contains(c.id)) {
+        diagnostics.add(
+          DiagnosticMessage(
+            DiagnosticSeverity.FAULT,
+            "Floating Stator Shorted to GND",
+            "${c.label} is a floating full-wave stator — do not connect AC1 & AC2 to Chassis Ground!"
+          )
+        )
+      } else if (statorSingleLegWarnIds.contains(c.id)) {
+        diagnostics.add(
+          DiagnosticMessage(
+            DiagnosticSeverity.INFO,
+            "Floating AC Leg Grounded",
+            "${c.label} has one full-wave AC leg grounded; disconnect it from Chassis Ground for true full-wave DC."
+          )
+        )
+      }
+      if (halfWaveRegOnFullWaveStatorIds.contains(c.id)) {
+        diagnostics.add(
+          DiagnosticMessage(
+            DiagnosticSeverity.INFO,
+            "Half-Wave Reg on Full-Wave Stator",
+            "Switch ${c.label} to Full-Wave or MOSFET reg to utilize both floating stator legs."
+          )
+        )
+      }
     }
 
-    // Flasher Relay oscillation (supports Thermal Bulb vs Electronic LED flasher)
+    // Flasher Relay oscillation (2-pin series flasher: B_IN -> L_OUT, supports Thermal vs Electronic LED)
     val signalLights = components.filter {
       it.type == ComponentType.TURN_SIGNAL_L || it.type == ComponentType.TURN_SIGNAL_R
     }
@@ -465,8 +584,7 @@ object MotorcycleCircuitSolver {
       if (c.type == ComponentType.FLASHER_RELAY) {
         val bRoot = findRoot(pinKey(c.id, "B_IN"))
         val inV = dcNetVoltages[bRoot] ?: 0f
-        val grounded = isGrounded(c.id, "GND")
-        val powered = inV >= 9.0f && grounded
+        val powered = inV >= 9.0f
         flasherActiveMap[c.id] = powered
         val hyperflash = c.flasherType == FlasherType.THERMAL_2PIN && lowWattSignals
         val phaseOn = if (hyperflash) (simTimeSec % 0.34f) < 0.19f else (simTimeSec % 0.72f) < 0.42f
@@ -824,8 +942,12 @@ object MotorcycleCircuitSolver {
           val grounded = isGrounded(c.id, "GND")
           val batV = pinDcVoltage(c.id, "BAT_IN")
           val btnV = pinDcVoltage(c.id, "BTN_IN")
-          val cranking = grounded && batV >= 8.5f && btnV >= 8.0f && (c.starterPressed || isCranking)
+          val cranking = grounded && batV >= 8.5f && btnV >= 8.0f
           val amps = if (cranking) 42.0f else 0f
+          if (grounded && btnV >= 8.0f) {
+            addPinLoad(c.id, "BTN_IN", 0.85f)
+            totalDcLoadAmps += 0.85f
+          }
           if (cranking) {
             addPinLoad(c.id, "BAT_IN", amps)
             totalDcLoadAmps += amps
@@ -833,8 +955,9 @@ object MotorcycleCircuitSolver {
           compRuntime[c.id] = ComponentRuntimeState(
             componentId = c.id,
             statusText = when {
+              !grounded && (batV >= 8.5f || btnV >= 8.0f) -> "NO GND"
               cranking -> "CRANKING 42A"
-              batV >= 9f && btnV >= 8f -> "READY"
+              batV >= 8.5f -> "READY"
               else -> "STANDBY"
             },
             isEnergized = cranking,
@@ -852,32 +975,46 @@ object MotorcycleCircuitSolver {
     val cdiSparkKvByRoot = HashMap<String, Float>()
     for (c in components) {
       if (c.type == ComponentType.CDI_UNIT) {
-        val grounded = isGrounded(c.id, "GND")
-        val killGrounded = isGrounded(c.id, "KILL")
+        val isSixPin = c.cdiMode == CdiMode.SIX_PIN_AC || c.cdiMode == CdiMode.DC_CDI
+        val hasKillPin = c.cdiMode != CdiMode.FOUR_PIN_LIFAN && c.cdiMode != CdiMode.FOUR_PIN_XRM
+        val isAcMode = c.cdiMode == CdiMode.FOUR_PIN_LIFAN ||
+          c.cdiMode == CdiMode.AC_CDI ||
+          c.cdiMode == CdiMode.SIX_PIN_AC ||
+          c.cdiMode == CdiMode.RACING_AC_CDI
+
+        val grounded = isGrounded(c.id, "GND") || (isSixPin && isGrounded(c.id, "GND_2"))
+        val killGrounded = hasKillPin && isGrounded(c.id, "KILL")
         val pickupSignal = statorPickupRoots.contains(findRoot(pinKey(c.id, "PICKUP")))
         val pwrRoot = findRoot(pinKey(c.id, "AC_PWR"))
         val pwrDcV = dcNetVoltages[pwrRoot] ?: 0f
+        val exciterShortedToGnd = isAcMode && groundRoots.contains(pwrRoot)
         val hasPower = when (c.cdiMode) {
-          CdiMode.AC_CDI, CdiMode.RACING_AC_CDI -> statorExciterRoots.contains(pwrRoot) || statorAcRoots.contains(pwrRoot)
-          CdiMode.DC_CDI -> pwrDcV >= 8.5f
+          CdiMode.FOUR_PIN_LIFAN, CdiMode.AC_CDI, CdiMode.SIX_PIN_AC, CdiMode.RACING_AC_CDI ->
+            !exciterShortedToGnd && (statorExciterRoots.contains(pwrRoot) || statorAcRoots.contains(pwrRoot))
+          CdiMode.FOUR_PIN_XRM, CdiMode.DC_CDI -> pwrDcV >= 8.5f
           CdiMode.TCI_IGNITION -> pwrDcV >= 9.0f
         }
         val dcDraw = when (c.cdiMode) {
-          CdiMode.DC_CDI -> if (pwrDcV >= 8.5f && grounded) 1.4f else 0f
+          CdiMode.FOUR_PIN_XRM, CdiMode.DC_CDI -> if (pwrDcV >= 8.5f && grounded) 1.4f else 0f
           CdiMode.TCI_IGNITION -> if (pwrDcV >= 9.0f && grounded) 2.8f else 0f
-          CdiMode.AC_CDI, CdiMode.RACING_AC_CDI -> 0f
+          CdiMode.FOUR_PIN_LIFAN, CdiMode.AC_CDI, CdiMode.SIX_PIN_AC, CdiMode.RACING_AC_CDI -> 0f
         }
         if (dcDraw > 0f) {
           addPinLoad(c.id, "AC_PWR", dcDraw)
           totalDcLoadAmps += dcDraw
         }
         val minRpm = when (c.cdiMode) {
+          CdiMode.FOUR_PIN_LIFAN -> 110f
           CdiMode.AC_CDI -> 120f
+          CdiMode.SIX_PIN_AC -> 115f
           CdiMode.RACING_AC_CDI -> 100f
-          CdiMode.DC_CDI, CdiMode.TCI_IGNITION -> 90f
+          CdiMode.FOUR_PIN_XRM, CdiMode.DC_CDI, CdiMode.TCI_IGNITION -> 90f
         }
         val sparkKv = when (c.cdiMode) {
+          CdiMode.FOUR_PIN_LIFAN -> 24f
+          CdiMode.FOUR_PIN_XRM -> 25f
           CdiMode.AC_CDI -> 22f
+          CdiMode.SIX_PIN_AC -> 23f
           CdiMode.DC_CDI -> 24f
           CdiMode.RACING_AC_CDI -> 28f
           CdiMode.TCI_IGNITION -> 26f
@@ -891,10 +1028,8 @@ object MotorcycleCircuitSolver {
         val status = when {
           !grounded -> "NO GND"
           killGrounded -> "KILLED (GND)"
-          !hasPower -> when (c.cdiMode) {
-            CdiMode.AC_CDI, CdiMode.RACING_AC_CDI -> "NO EXCITER"
-            CdiMode.DC_CDI, CdiMode.TCI_IGNITION -> "NO +12V"
-          }
+          exciterShortedToGnd -> "EXC KILLED"
+          !hasPower -> if (isAcMode) "NO EXCITER" else "NO +12V"
           engineRpm <= minRpm -> "ARMED (${c.cdiMode.shortLabel})"
           !pickupSignal -> "NO PICKUP"
           else -> "${c.cdiMode.shortLabel} ${(engineRpm / 60f).toInt()}Hz"
@@ -903,7 +1038,7 @@ object MotorcycleCircuitSolver {
           componentId = c.id,
           statusText = status,
           isEnergized = firing || hasPower,
-          voltage = if (c.cdiMode == CdiMode.AC_CDI || c.cdiMode == CdiMode.RACING_AC_CDI) statorExciterVoltage else pwrDcV,
+          voltage = if (isAcMode) statorExciterVoltage else pwrDcV,
           currentAmps = if (firing) (if (dcDraw > 0f) dcDraw else 0.45f) else dcDraw,
           sparkActive = firing,
         )
@@ -951,25 +1086,6 @@ object MotorcycleCircuitSolver {
       }
     }
 
-    // Check Fuse Tripping (dead short OR overcurrent > fuseRatingAmps * 1.25f)
-    val trippedFuseIds = HashSet<String>()
-    for (c in components) {
-      if (c.type == ComponentType.MAIN_FUSE && !c.fuseBlown) {
-        val r = findRoot(pinKey(c.id, "IN"))
-        val ampsOnNet = netLoadAmps[r] ?: 0f
-        if (shortRoots.contains(r) || ampsOnNet > c.fuseRatingAmps * 1.25f) {
-          trippedFuseIds.add(c.id)
-          diagnostics.add(
-            DiagnosticMessage(
-              DiagnosticSeverity.FAULT,
-              "${c.fuseRatingAmps}A Fuse Blown",
-              "${c.label} tripped (${if (shortRoots.contains(r)) "Dead Short" else "${"%.1f".format(ampsOnNet)}A overload"})."
-            )
-          )
-        }
-      }
-    }
-
     // Battery & Regulator Power Balance
     var netBatteryVoltage = 12.6f
     var netChargingAmps = 0f
@@ -993,21 +1109,200 @@ object MotorcycleCircuitSolver {
       systemBusVoltage = regSourceRoots.values.maxOrNull() ?: 0f
     }
 
+    // Check Fuse Tripping using isolated per-fuse series BFS so parallel high-current cables (e.g. Starter Motor) don't trip Main Fuse
+    fun evaluateFuseBranch(fuse: PlacedComponent): Pair<Float, Boolean> {
+      val adj = HashMap<String, MutableList<String>>()
+      fun link(a: String, b: String) {
+        adj.getOrPut(a) { ArrayList() }.add(b)
+        adj.getOrPut(b) { ArrayList() }.add(a)
+      }
+      for (w in wires) {
+        if (compById.containsKey(w.fromComponentId) && compById.containsKey(w.toComponentId)) {
+          link(pinKey(w.fromComponentId, w.fromPinId), pinKey(w.toComponentId, w.toPinId))
+        }
+      }
+      for (other in components) {
+        when (other.type) {
+          ComponentType.GROUND_BUS -> {
+            link(pinKey(other.id, "GND"), pinKey(other.id, "GND_L"))
+            link(pinKey(other.id, "GND"), pinKey(other.id, "GND_R"))
+          }
+          ComponentType.JUNCTION_NODE -> {
+            link(pinKey(other.id, "A"), pinKey(other.id, "B"))
+            link(pinKey(other.id, "A"), pinKey(other.id, "C"))
+            link(pinKey(other.id, "A"), pinKey(other.id, "D"))
+          }
+          ComponentType.MAIN_FUSE -> if (other.id != fuse.id && !other.fuseBlown) {
+            link(pinKey(other.id, "IN"), pinKey(other.id, "OUT"))
+          }
+          ComponentType.RELAY_4PIN -> if (energizedRelayIds.contains(other.id)) {
+            link(pinKey(other.id, "COM_30"), pinKey(other.id, "NO_87"))
+          }
+          ComponentType.RELAY_5PIN -> link(
+            pinKey(other.id, "COM_30"),
+            pinKey(other.id, if (energizedRelayIds.contains(other.id)) "NO_87" else "NC_87A"),
+          )
+          ComponentType.STARTER_RELAY -> if (energizedRelayIds.contains(other.id)) {
+            link(pinKey(other.id, "BAT_30"), pinKey(other.id, "MTR_87"))
+          }
+          ComponentType.FLASHER_RELAY -> if (flasherActiveMap[other.id] == true && flasherPhaseMap[other.id] == true) {
+            link(pinKey(other.id, "B_IN"), pinKey(other.id, "L_OUT"))
+          }
+          ComponentType.PUSH_BUTTON -> if (other.buttonPressed) link(pinKey(other.id, "IN"), pinKey(other.id, "OUT"))
+          ComponentType.TOGGLE_SWITCH -> if (other.switchClosed) link(pinKey(other.id, "IN"), pinKey(other.id, "OUT"))
+          ComponentType.IGNITION_SWITCH -> if (other.keyState == IgnitionKeyState.ON) {
+            link(pinKey(other.id, "BAT"), pinKey(other.id, "ACC"))
+          } else {
+            link(pinKey(other.id, "KILL"), pinKey(other.id, "GND"))
+          }
+          ComponentType.KILL_SWITCH -> if (!other.killSwitchRun) {
+            link(pinKey(other.id, "CDI_KILL"), pinKey(other.id, "GND"))
+          }
+          ComponentType.HEADLIGHT_SWITCH -> when (other.beamSwitchState) {
+            BeamSwitchState.LOW -> link(pinKey(other.id, "IN"), pinKey(other.id, "LO"))
+            BeamSwitchState.HIGH -> link(pinKey(other.id, "IN"), pinKey(other.id, "HI"))
+            BeamSwitchState.OFF -> Unit
+          }
+          ComponentType.SIGNAL_SWITCH -> when (other.signalSwitchState) {
+            SignalSwitchState.LEFT -> link(pinKey(other.id, "IN"), pinKey(other.id, "LEFT"))
+            SignalSwitchState.RIGHT -> link(pinKey(other.id, "IN"), pinKey(other.id, "RIGHT"))
+            SignalSwitchState.OFF -> Unit
+          }
+          ComponentType.HAZARD_SWITCH -> if (other.hazardOn) {
+            link(pinKey(other.id, "IN"), pinKey(other.id, "LEFT"))
+            link(pinKey(other.id, "IN"), pinKey(other.id, "RIGHT"))
+          }
+          ComponentType.BRAKE_SWITCH -> if (other.brakePressed) link(pinKey(other.id, "IN"), pinKey(other.id, "OUT"))
+          ComponentType.NE555_DELAY_ON,
+          ComponentType.NE555_DELAY_OFF,
+          ComponentType.MONOSTABLE_TIMER -> if (activeTimerOutIds.contains(other.id)) {
+            link(pinKey(other.id, "VCC"), pinKey(other.id, "OUT"))
+          }
+          ComponentType.GEAR_UP_DOWN_SWITCH -> when (other.gearShiftPress) {
+            GearShiftPress.UP -> link(pinKey(other.id, "IN"), pinKey(other.id, "UP"))
+            GearShiftPress.DOWN -> link(pinKey(other.id, "IN"), pinKey(other.id, "DN"))
+            GearShiftPress.NONE -> Unit
+          }
+          ComponentType.TRANSMISSION_GEARBOX -> {
+            val gear = other.currentGear.coerceIn(0, other.gearboxMaxMode.maxGear)
+            val gearPin = if (gear == 0) "G_N" else "G_$gear"
+            link(pinKey(other.id, gearPin), pinKey(other.id, "GND"))
+          }
+          ComponentType.VOLT_AMMETER -> link(pinKey(other.id, "SHUNT_IN"), pinKey(other.id, "SHUNT_OUT"))
+          ComponentType.MULTIMETER -> if (other.multimeterMode == MultimeterMode.DC_AMPS) {
+            link(pinKey(other.id, "POS"), pinKey(other.id, "COM"))
+          }
+          ComponentType.DIODE -> {
+            val aR = findRoot(pinKey(other.id, "ANODE"))
+            val kR = findRoot(pinKey(other.id, "CATHODE"))
+            val vA = dcNetVoltages[aR] ?: 0f
+            val vK = dcNetVoltages[kR] ?: 0f
+            if (vA >= 1.2f && (groundRoots.contains(kR) || vA - 0.7f >= vK - 0.15f)) {
+              link(pinKey(other.id, "ANODE"), pinKey(other.id, "CATHODE"))
+            }
+          }
+          else -> Unit
+        }
+      }
+
+      fun reachable(start: String): HashSet<String> {
+        val vis = HashSet<String>()
+        val q = ArrayDeque<String>()
+        vis.add(start)
+        q.addLast(start)
+        while (q.isNotEmpty()) {
+          val cur = q.removeFirst()
+          adj[cur]?.forEach { nxt ->
+            if (vis.add(nxt)) q.addLast(nxt)
+          }
+        }
+        return vis
+      }
+
+      val inSet = reachable(pinKey(fuse.id, "IN"))
+      val outStart = pinKey(fuse.id, "OUT")
+      if (inSet.contains(outStart)) {
+        return 0f to false
+      }
+      val outSet = reachable(outStart)
+
+      fun hasDcSource(pins: Set<String>): Boolean = components.any { other ->
+        when (other.type) {
+          ComponentType.BATTERY_12V -> isGrounded(other.id, "NEG") && pins.contains(pinKey(other.id, "POS"))
+          ComponentType.REGULATOR_RECTIFIER -> isGrounded(other.id, "GND") && engineRpm > 50f &&
+            other.regulatorType != RegulatorType.AC_ONLY_LIMITER && pins.contains(pinKey(other.id, "DC_OUT"))
+          else -> false
+        }
+      }
+
+      val gndPins = components.filter { it.type == ComponentType.GROUND_BUS }.map { pinKey(it.id, "GND") }
+      val inHasSrc = hasDcSource(inSet)
+      val outHasSrc = hasDcSource(outSet)
+      val inHasGnd = gndPins.any { it in inSet }
+      val outHasGnd = gndPins.any { it in outSet }
+
+      val deadShortThrough = (inHasSrc && outHasGnd) || (outHasSrc && inHasGnd)
+      val throughAmps = when {
+        inHasSrc && !outHasSrc -> outSet.sumOf { (pinLoadAmps[it] ?: 0f).toDouble() }.toFloat()
+        outHasSrc && !inHasSrc -> inSet.sumOf { (pinLoadAmps[it] ?: 0f).toDouble() }.toFloat()
+        inHasSrc && outHasSrc -> {
+          val outHasReg = components.any { it.type == ComponentType.REGULATOR_RECTIFIER && outSet.contains(pinKey(it.id, "DC_OUT")) }
+          val inHasReg = components.any { it.type == ComponentType.REGULATOR_RECTIFIER && inSet.contains(pinKey(it.id, "DC_OUT")) }
+          val outLoads = outSet.sumOf { (pinLoadAmps[it] ?: 0f).toDouble() }.toFloat()
+          val inLoads = inSet.sumOf { (pinLoadAmps[it] ?: 0f).toDouble() }.toFloat()
+          when {
+            inHasReg && !outHasReg -> outLoads + netChargingAmps.coerceAtLeast(0f)
+            outHasReg && !inHasReg -> inLoads + netChargingAmps.coerceAtLeast(0f)
+            else -> outLoads
+          }
+        }
+        else -> 0f
+      }
+      return throughAmps to deadShortThrough
+    }
+
+    val trippedFuseIds = HashSet<String>()
+    val fuseThroughAmps = HashMap<String, Float>()
+    for (c in components) {
+      if (c.type == ComponentType.MAIN_FUSE) {
+        if (c.fuseBlown) {
+          fuseThroughAmps[c.id] = 0f
+        } else {
+          val (ampsThroughFuse, isDeadShort) = evaluateFuseBranch(c)
+          fuseThroughAmps[c.id] = ampsThroughFuse
+          if (isDeadShort || ampsThroughFuse > c.fuseRatingAmps * 1.25f) {
+            trippedFuseIds.add(c.id)
+            diagnostics.add(
+              DiagnosticMessage(
+                DiagnosticSeverity.FAULT,
+                "${c.fuseRatingAmps}A Fuse Blown",
+                "${c.label} tripped (${if (isDeadShort) "Dead Short" else "${"%.1f".format(ampsThroughFuse)}A overload"})."
+              )
+            )
+          }
+        }
+      }
+    }
+
     for (c in components) {
       if (compRuntime.containsKey(c.id)) continue
       when (c.type) {
         ComponentType.STATOR_COIL -> {
+          val isFullWave = c.statorType == StatorType.FOUR_WIRE_FULL_WAVE || c.statorType == StatorType.FIVE_WIRE_FULL_WAVE
           val grounded = isGrounded(c.id, "GND")
-          val active = grounded && engineRpm > 50f
+          val floatingShort = statorFloatingShortIds.contains(c.id)
+          val active = engineRpm > 50f && !floatingShort && (grounded || isFullWave)
           compRuntime[c.id] = ComponentRuntimeState(
             componentId = c.id,
             statusText = when {
-              !grounded -> "NO GND"
-              active -> "${engineRpm.toInt()} RPM • ${"%.1f".format(statorAcVoltage)}V AC"
-              else -> "0 RPM"
+              floatingShort -> "FLOAT GND SHORT!"
+              !isFullWave && !grounded -> "${c.statorType.shortLabel} NO GND"
+              active -> "${c.statorType.shortLabel} • ${"%.1f".format(statorAcVoltage)}V~"
+              else -> "${c.statorType.shortLabel} 0 RPM"
             },
             isEnergized = active,
             voltage = if (active) statorAcVoltage else 0f,
+            isFaulted = floatingShort,
           )
         }
         ComponentType.REGULATOR_RECTIFIER -> {
@@ -1053,8 +1348,7 @@ object MotorcycleCircuitSolver {
         }
         ComponentType.MAIN_FUSE -> {
           val blown = c.fuseBlown || trippedFuseIds.contains(c.id)
-          val r = findRoot(pinKey(c.id, "IN"))
-          val netAmps = netLoadAmps[r] ?: 0f
+          val netAmps = fuseThroughAmps[c.id] ?: 0f
           val v = if (blown) pinDcVoltage(c.id, "IN") else pinDcVoltage(c.id, "OUT")
           compRuntime[c.id] = ComponentRuntimeState(
             componentId = c.id,
@@ -1197,7 +1491,9 @@ object MotorcycleCircuitSolver {
             voltage = v,
           )
         }
-        ComponentType.NE555_DELAY_ON, ComponentType.NE555_DELAY_OFF -> {
+        ComponentType.NE555_DELAY_ON,
+        ComponentType.NE555_DELAY_OFF,
+        ComponentType.MONOSTABLE_TIMER -> {
           val vccV = pinDcVoltage(c.id, "VCC")
           val gndOk = isGrounded(c.id, "GND")
           val trigV = pinDcVoltage(c.id, "TRIG")
@@ -1219,6 +1515,14 @@ object MotorcycleCircuitSolver {
                 "WAIT ${"%.1f".format(rem)}s"
               }
               else -> "IDLE (${c.timerDelaySec.toInt()}s)"
+            }
+            c.type == ComponentType.MONOSTABLE_TIMER -> when {
+              outOn -> {
+                val rem = (c.timerDelaySec - (simTimeSec - (tracker?.edgeTimeSec ?: simTimeSec))).coerceAtLeast(0f)
+                "PULSE ${"%.1f".format(rem)}s"
+              }
+              trigHigh -> "DONE (REL TRIG)"
+              else -> "ARMED (${c.timerDelaySec.toInt()}s)"
             }
             else -> when {
               trigHigh -> "TRIG ON (${c.timerDelaySec.toInt()}s)"
@@ -1430,7 +1734,11 @@ object MotorcycleCircuitSolver {
       val nAc = statorAcRoots.contains(nr)
       val pGnd = groundRoots.contains(pr)
       val nGnd = groundRoots.contains(nr)
+      val isFloatingPair = statorFullWaveLegsByComp.values.any { (a1, a2) ->
+        (pr == a1 && nr == a2) || (pr == a2 && nr == a1)
+      }
       return when {
+        isFloatingPair -> if (acLimitedRoots.contains(pr) || acLimitedRoots.contains(nr)) min(12.8f, statorAcVoltage) else statorAcVoltage
         pAc && nGnd -> if (acLimitedRoots.contains(pr)) min(12.8f, statorAcVoltage) else statorAcVoltage
         nAc && pGnd -> if (acLimitedRoots.contains(nr)) min(12.8f, statorAcVoltage) else statorAcVoltage
         else -> 0f
@@ -1487,7 +1795,9 @@ object MotorcycleCircuitSolver {
             link(pinKey(other.id, "IN"), pinKey(other.id, "RIGHT"))
           }
           ComponentType.BRAKE_SWITCH -> if (other.brakePressed) link(pinKey(other.id, "IN"), pinKey(other.id, "OUT"))
-          ComponentType.NE555_DELAY_ON, ComponentType.NE555_DELAY_OFF -> if (activeTimerOutIds.contains(other.id)) {
+          ComponentType.NE555_DELAY_ON,
+          ComponentType.NE555_DELAY_OFF,
+          ComponentType.MONOSTABLE_TIMER -> if (activeTimerOutIds.contains(other.id)) {
             link(pinKey(other.id, "VCC"), pinKey(other.id, "OUT"))
           }
           ComponentType.VOLT_AMMETER -> if (other.id != meterId) link(pinKey(other.id, "SHUNT_IN"), pinKey(other.id, "SHUNT_OUT"))
@@ -1664,10 +1974,28 @@ object MotorcycleCircuitSolver {
           }
           ComponentType.STARTER_MOTOR -> edge(pinKey(c.id, "POS"), pinKey(c.id, "GND"), 0.3f)
           ComponentType.IGNITION_COIL -> edge(pinKey(c.id, "PRIMARY"), pinKey(c.id, "GND"), 1.8f)
-          ComponentType.STATOR_COIL -> {
-            edge(pinKey(c.id, "AC_OUT"), pinKey(c.id, "GND"), 0.9f)
-            edge(pinKey(c.id, "EXCITER"), pinKey(c.id, "GND"), 240.0f)
-            edge(pinKey(c.id, "PICKUP"), pinKey(c.id, "GND"), 140.0f)
+          ComponentType.STATOR_COIL -> when (c.statorType) {
+            StatorType.FOUR_WIRE_HALF_WAVE -> {
+              edge(pinKey(c.id, "AC_OUT"), pinKey(c.id, "GND"), 0.9f)
+              edge(pinKey(c.id, "EXCITER"), pinKey(c.id, "GND"), 240.0f)
+              edge(pinKey(c.id, "PICKUP"), pinKey(c.id, "GND"), 140.0f)
+            }
+            StatorType.FIVE_WIRE_HALF_WAVE -> {
+              edge(pinKey(c.id, "AC_OUT"), pinKey(c.id, "GND"), 0.7f)
+              edge(pinKey(c.id, "CHARGE"), pinKey(c.id, "GND"), 1.1f)
+              edge(pinKey(c.id, "AC_OUT"), pinKey(c.id, "CHARGE"), 0.4f)
+              edge(pinKey(c.id, "EXCITER"), pinKey(c.id, "GND"), 240.0f)
+              edge(pinKey(c.id, "PICKUP"), pinKey(c.id, "GND"), 140.0f)
+            }
+            StatorType.FOUR_WIRE_FULL_WAVE -> {
+              edge(pinKey(c.id, "AC_OUT"), pinKey(c.id, "AC_2"), 1.2f)
+              edge(pinKey(c.id, "PICKUP"), pinKey(c.id, "GND"), 140.0f)
+            }
+            StatorType.FIVE_WIRE_FULL_WAVE -> {
+              edge(pinKey(c.id, "AC_OUT"), pinKey(c.id, "AC_2"), 1.2f)
+              edge(pinKey(c.id, "EXCITER"), pinKey(c.id, "GND"), 240.0f)
+              edge(pinKey(c.id, "PICKUP"), pinKey(c.id, "GND"), 140.0f)
+            }
           }
           ComponentType.DIODE -> {
             // Directional forward silicon diode resistance (does not trigger <50 ohm continuity beep; blocks reverse)
@@ -1926,7 +2254,7 @@ object MotorcycleCircuitSolver {
     // Resolve Pin & Wire Runtime States
     val pinStates = HashMap<String, PinRuntimeState>()
     for (c in components) {
-      for (p in ComponentPinCatalog.pinsFor(c.type)) {
+      for (p in ComponentPinCatalog.pinsFor(c)) {
         val key = pinKey(c.id, p.id)
         val root = findRoot(key)
         val kind: SignalKind
@@ -2014,6 +2342,7 @@ object MotorcycleCircuitSolver {
             fromType == ComponentType.STARTER_RELAY || toType == ComponentType.STARTER_RELAY ||
             fromType == ComponentType.NE555_DELAY_ON || toType == ComponentType.NE555_DELAY_ON ||
             fromType == ComponentType.NE555_DELAY_OFF || toType == ComponentType.NE555_DELAY_OFF ||
+            fromType == ComponentType.MONOSTABLE_TIMER || toType == ComponentType.MONOSTABLE_TIMER ||
             fromType == ComponentType.GEAR_UP_DOWN_SWITCH || toType == ComponentType.GEAR_UP_DOWN_SWITCH ||
             fromType == ComponentType.HAZARD_SWITCH || toType == ComponentType.HAZARD_SWITCH ||
             fromType == ComponentType.IGNITION_SWITCH || toType == ComponentType.IGNITION_SWITCH
