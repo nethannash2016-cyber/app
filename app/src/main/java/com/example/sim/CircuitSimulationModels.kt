@@ -1,5 +1,8 @@
 package com.example.sim
 
+import com.example.model.WireConnection
+import com.example.model.WireGauge
+
 enum class SignalKind {
   NONE,
   GROUND,
@@ -14,6 +17,16 @@ enum class DiagnosticSeverity {
   INFO,
   WARNING,
   FAULT,
+}
+
+enum class WireHealthStatus(val label: String) {
+  SHORT_CIRCUIT("Dead Short"),
+  OVERLOAD_CRITICAL("Overloaded"),
+  RUNNING_HOT("Running Hot"),
+  WIRING_ISSUE("Wiring Issue"),
+  WARM("Warm"),
+  OK("Healthy"),
+  IDLE("Standby"),
 }
 
 data class DiagnosticMessage(
@@ -37,6 +50,22 @@ data class WireRuntimeState(
   val signalKind: SignalKind,
   val flowReversed: Boolean = false,
   val isFaultShort: Boolean = false,
+  val gauge: WireGauge = WireGauge.AWG_18,
+  val maxAmpacityAmps: Float = gauge.maxAmps,
+  val ampacityRatio: Float = 0f,
+  val estimatedTempC: Float = 28f,
+  val voltageDropV: Float = 0f,
+  val healthStatus: WireHealthStatus = WireHealthStatus.IDLE,
+  val recommendedGauge: WireGauge? = null,
+  val analysisTitle: String = "Standby (0.0A)",
+  val analysisDetail: String = "No active load on this wire.",
+)
+
+data class WireAnalysisEntry(
+  val wire: WireConnection,
+  val fromLabel: String,
+  val toLabel: String,
+  val runtime: WireRuntimeState,
 )
 
 data class TimerTrackState(
@@ -81,6 +110,7 @@ data class SimulationSnapshot(
   val statorAcVoltage: Float = 0f,
   val pinStates: Map<String, PinRuntimeState> = emptyMap(),
   val wireStates: Map<String, WireRuntimeState> = emptyMap(),
+  val wireAnalyses: List<WireAnalysisEntry> = emptyList(),
   val componentStates: Map<String, ComponentRuntimeState> = emptyMap(),
   val diagnostics: List<DiagnosticMessage> = emptyList(),
   val trippedFuseIds: Set<String> = emptySet(),

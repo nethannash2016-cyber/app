@@ -118,7 +118,7 @@ fun PartsTraySheet(
       ) {
         items(ComponentCategory.entries, key = { it.name }) { category ->
           val itemsInCat = remember(category) {
-            ComponentType.entries.filter { it.category == category }
+            ComponentType.entries.filter { it.category == category && it != ComponentType.SIGNAL_INDICATOR }
           }
           val isExpanded = category in expandedCategories
 
@@ -200,8 +200,17 @@ fun PartsTraySheet(
                       .padding(horizontal = 14.dp, vertical = 12.dp)
                       .testTag("add_part_${type.name}"),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                   ) {
+                    PartTrayPreviewIcon(
+                      type = type,
+                      modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(BlueprintVoid.copy(alpha = 0.75f))
+                        .border(1.dp, BlueprintBorder, RoundedCornerShape(8.dp))
+                        .padding(4.dp),
+                    )
                     Column(modifier = Modifier.weight(1f)) {
                       Text(
                         text = type.displayName,

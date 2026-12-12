@@ -8,12 +8,15 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
@@ -31,6 +34,7 @@ import com.example.model.HarnessDocument
 import com.example.model.WireColor
 import com.example.sim.SignalKind
 import com.example.sim.SimulationSnapshot
+import com.example.sim.WireHealthStatus
 import com.example.ui.EditorMode
 import com.example.ui.WireDragState
 import com.example.ui.theme.BlueprintGridMajor
@@ -42,7 +46,9 @@ import com.example.ui.theme.GroundEmerald
 import com.example.ui.theme.SparkAmber
 import com.example.ui.theme.SparkAmberGlow
 import com.example.ui.theme.VoltCyan
+import kotlin.math.PI
 import kotlin.math.hypot
+import kotlin.math.sin
 
 @Composable
 fun SchematicCanvas(
@@ -52,12 +58,14 @@ fun SchematicCanvas(
   editorMode: EditorMode,
   selectedComponentId: String?,
   selectedWireId: String?,
+  groupSelectionIds: Set<String> = emptySet(),
   activeWireColorChoice: WireColor?,
   panOffset: Offset,
   zoomScale: Float,
   onPanZoomChange: (Offset, Float) -> Unit,
   onSelectComponent: (String?) -> Unit,
   onSelectWire: (String?) -> Unit,
+  onToggleGroupMember: (String) -> Unit = {},
   onToggleComponentAction: (String) -> Unit,
   onPushButtonPress: (String, Boolean) -> Unit,
   onTriggerGearSwitch: (String, GearShiftPress) -> Unit = { _, _ -> },
@@ -179,8 +187,69 @@ fun SchematicCanvas(
         my += majorStep
       }
 
-      val hasActiveBeads = snapshot.wireStates.values.any { it.energized && it.currentAmps > 0.05f }
-      val animTimeSec = if (hasActiveBeads) animTimeProvider() else 0f
+      // Draw dashed bounding frames around persistent groups & active Group Mode selection
+      val groupDash = previewDashEffect
+      val groupedClusters = document.components.filter { it.groupId != null }.groupBy { it.groupId }
+      groupedClusters.values.forEach { members ->
+        if (members.size >= 2) {
+          val minX = members.minOf { it.x } - 10f
+          val minY = members.minOf { it.y } - 10f
+          val maxX = members.maxOf { it.x + it.type.widthDp } + 10f
+          val maxY = members.maxOf { it.y + it.type.heightDp } + 10f
+          val sx = panOffset.x + minX * pxPerDp
+          val sy = panOffset.y + minY * pxPerDp
+          val sw = (maxX - minX) * pxPerDp
+          val sh = (maxY - minY) * pxPerDp
+          drawRoundRect(
+            color = VoltCyan.copy(alpha = 0.06f),
+            topLeft = Offset(sx, sy),
+            size = Size(sw, sh),
+            cornerRadius = CornerRadius(14f * zoomScale, 14f * zoomScale),
+          )
+          drawRoundRect(
+            color = VoltCyan.copy(alpha = 0.45f),
+            topLeft = Offset(sx, sy),
+            size = Size(sw, sh),
+            cornerRadius = CornerRadius(14f * zoomScale, 14f * zoomScale),
+            style = Stroke(width = 1.8f * zoomScale, pathEffect = groupDash),
+          )
+        }
+      }
+      if (groupSelectionIds.size >= 2) {
+        val selMembers = document.components.filter { it.id in groupSelectionIds }
+        if (selMembers.size >= 2) {
+          val minX = selMembers.minOf { it.x } - 14f
+          val minY = selMembers.minOf { it.y } - 14f
+          val maxX = selMembers.maxOf { it.x + it.type.widthDp } + 14f
+          val maxY = selMembers.maxOf { it.y + it.type.heightDp } + 14f
+          val sx = panOffset.x + minX * pxPerDp
+          val sy = panOffset.y + minY * pxPerDp
+          val sw = (maxX - minX) * pxPerDp
+          val sh = (maxY - minY) * pxPerDp
+          drawRoundRect(
+            color = GroundEmerald.copy(alpha = 0.08f),
+            topLeft = Offset(sx, sy),
+            size = Size(sw, sh),
+            cornerRadius = CornerRadius(16f * zoomScale, 16f * zoomScale),
+          )
+          drawRoundRect(
+            color = GroundEmerald.copy(alpha = 0.72f),
+            topLeft = Offset(sx, sy),
+            size = Size(sw, sh),
+            cornerRadius = CornerRadius(16f * zoomScale, 16f * zoomScale),
+            style = Stroke(width = 2.4f * zoomScale, pathEffect = groupDash),
+          )
+        }
+      }
+
+      val hasAnimatedOverlay = snapshot.wireStates.values.any {
+        (it.energized && it.currentAmps > 0.05f) ||
+          it.healthStatus == WireHealthStatus.RUNNING_HOT ||
+          it.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL ||
+          it.healthStatus == WireHealthStatus.SHORT_CIRCUIT
+      }
+      val animTimeSec = if (hasAnimatedOverlay) animTimeProvider() else 0f
+      val thermalPulse = (0.5f + 0.5f * sin(2.0 * PI * 2.2 * animTimeSec)).toFloat()
 
       for (w in document.wires) {
         val fc = compMap[w.fromComponentId] ?: continue
@@ -202,6 +271,7 @@ fun SchematicCanvas(
 
         val wState = snapshot.wireStates[w.id]
         val isSel = w.id == selectedWireId
+        val gaugeScale = w.gauge.strokeScale
         val baseWireColor = Color(w.wireColor.hex)
         val glowColor = when (wState?.signalKind) {
           SignalKind.FAULT_SHORT -> FaultCrimson
@@ -217,22 +287,49 @@ fun SchematicCanvas(
           drawPath(
             path = wirePath,
             color = SparkAmberGlow.copy(alpha = 0.45f),
-            style = Stroke(width = 11f * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            style = Stroke(width = 11f * gaugeScale * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
           )
         }
 
-        if (wState?.energized == true) {
-          drawPath(
-            path = wirePath,
-            color = glowColor.copy(alpha = 0.25f),
-            style = Stroke(width = 7.5f * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
-          )
+        when (wState?.healthStatus) {
+          WireHealthStatus.SHORT_CIRCUIT, WireHealthStatus.OVERLOAD_CRITICAL -> {
+            drawPath(
+              path = wirePath,
+              color = FaultCrimson.copy(alpha = 0.35f + 0.35f * thermalPulse),
+              style = Stroke(width = (10.5f * gaugeScale) * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+          }
+          WireHealthStatus.RUNNING_HOT -> {
+            drawPath(
+              path = wirePath,
+              color = Color(0xFFF97316).copy(alpha = 0.32f + 0.28f * thermalPulse),
+              style = Stroke(width = (9.5f * gaugeScale) * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+          }
+          WireHealthStatus.WIRING_ISSUE -> {
+            drawPath(
+              path = wirePath,
+              color = SparkAmber.copy(alpha = 0.36f),
+              style = Stroke(width = (8.5f * gaugeScale) * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+          }
+          else -> if (wState?.energized == true) {
+            drawPath(
+              path = wirePath,
+              color = glowColor.copy(alpha = 0.25f),
+              style = Stroke(width = 7.5f * gaugeScale * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+          }
         }
 
         drawPath(
           path = wirePath,
-          color = if (wState?.isFaultShort == true) FaultCrimson else baseWireColor.copy(alpha = if (wState?.energized == true) 1f else 0.75f),
-          style = Stroke(width = 3.2f * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
+          color = if (wState?.isFaultShort == true || wState?.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL) {
+            FaultCrimson
+          } else {
+            baseWireColor.copy(alpha = if (wState?.energized == true) 1f else 0.75f)
+          },
+          style = Stroke(width = 3.2f * gaugeScale * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
 
         w.wireColor.stripeHex?.let { stripe ->
@@ -240,7 +337,7 @@ fun SchematicCanvas(
             path = wirePath,
             color = Color(stripe),
             style = Stroke(
-              width = 1.8f * zoomScale,
+              width = 1.8f * gaugeScale * zoomScale,
               pathEffect = stripeDashEffect,
             ),
           )
@@ -322,66 +419,70 @@ fun SchematicCanvas(
         }
     ) {
       document.components.forEach { comp ->
-        ComponentNodeCard(
-          component = comp,
-          runtimeState = snapshot.componentStates[comp.id],
-          pinStates = snapshot.pinStates,
-          isSelected = comp.id == selectedComponentId,
-          editorMode = editorMode,
-          animTimeProvider = animTimeProvider,
-          engineRpm = snapshot.engineRpm,
-          hoveredPinTarget = wireDrag?.hoveredTarget,
-          tapWireSourcePin = tapWireSource,
-          onSelect = { onSelectComponent(comp.id) },
-          onToggleAction = { onToggleComponentAction(comp.id) },
-          onPushButtonPress = { pressed -> onPushButtonPress(comp.id, pressed) },
-          onGearShiftPress = { dir -> onTriggerGearSwitch(comp.id, dir) },
-          onMoveDrag = { dx, dy, end -> onMoveComponent(comp.id, dx, dy, end) },
-          onPinDragStart = { pinId, sx, sy ->
-            tapWireSource = null
-            wireDrag = WireDragState(
-              fromComponentId = comp.id,
-              fromPinId = pinId,
-              startWorldX = sx,
-              startWorldY = sy,
-              currentWorldX = sx,
-              currentWorldY = sy,
-            )
-          },
-          onPinDragDelta = { dx, dy ->
-            wireDrag = wireDrag?.let { cur ->
-              val nx = cur.currentWorldX + dx
-              val ny = cur.currentWorldY + dy
-              val hovered = findClosestPin(nx, ny, cur.fromComponentId, cur.fromPinId)
-              cur.copy(currentWorldX = nx, currentWorldY = ny, hoveredTarget = hovered)
-            }
-          },
-          onPinDragEnd = {
-            wireDrag?.let { drag ->
-              val target = drag.hoveredTarget ?: findClosestPin(
-                drag.currentWorldX,
-                drag.currentWorldY,
-                drag.fromComponentId,
-                drag.fromPinId,
+        key(comp.id) {
+          ComponentNodeCard(
+            component = comp,
+            runtimeState = snapshot.componentStates[comp.id],
+            pinStates = snapshot.pinStates,
+            isSelected = comp.id == selectedComponentId,
+            isGroupSelected = comp.id in groupSelectionIds,
+            editorMode = editorMode,
+            animTimeProvider = animTimeProvider,
+            engineRpm = snapshot.engineRpm,
+            hoveredPinTarget = wireDrag?.hoveredTarget,
+            tapWireSourcePin = tapWireSource,
+            onSelect = { onSelectComponent(comp.id) },
+            onToggleGroupMember = { onToggleGroupMember(comp.id) },
+            onToggleAction = { onToggleComponentAction(comp.id) },
+            onPushButtonPress = { pressed -> onPushButtonPress(comp.id, pressed) },
+            onGearShiftPress = { dir -> onTriggerGearSwitch(comp.id, dir) },
+            onMoveDrag = { dx, dy, end -> onMoveComponent(comp.id, dx, dy, end) },
+            onPinDragStart = { pinId, sx, sy ->
+              tapWireSource = null
+              wireDrag = WireDragState(
+                fromComponentId = comp.id,
+                fromPinId = pinId,
+                startWorldX = sx,
+                startWorldY = sy,
+                currentWorldX = sx,
+                currentWorldY = sy,
               )
-              if (target != null) {
-                onAddWire(drag.fromComponentId, drag.fromPinId, target.first, target.second)
+            },
+            onPinDragDelta = { dx, dy ->
+              wireDrag = wireDrag?.let { cur ->
+                val nx = cur.currentWorldX + dx
+                val ny = cur.currentWorldY + dy
+                val hovered = findClosestPin(nx, ny, cur.fromComponentId, cur.fromPinId)
+                cur.copy(currentWorldX = nx, currentWorldY = ny, hoveredTarget = hovered)
               }
-            }
-            wireDrag = null
-          },
-          onPinTap = { pinId ->
-            val src = tapWireSource
-            if (src == null) {
-              tapWireSource = comp.id to pinId
-            } else if (src.first == comp.id && src.second == pinId) {
-              tapWireSource = null
-            } else {
-              onAddWire(src.first, src.second, comp.id, pinId)
-              tapWireSource = null
-            }
-          },
-        )
+            },
+            onPinDragEnd = {
+              wireDrag?.let { drag ->
+                val target = drag.hoveredTarget ?: findClosestPin(
+                  drag.currentWorldX,
+                  drag.currentWorldY,
+                  drag.fromComponentId,
+                  drag.fromPinId,
+                )
+                if (target != null) {
+                  onAddWire(drag.fromComponentId, drag.fromPinId, target.first, target.second)
+                }
+              }
+              wireDrag = null
+            },
+            onPinTap = { pinId ->
+              val src = tapWireSource
+              if (src == null) {
+                tapWireSource = comp.id to pinId
+              } else if (src.first == comp.id && src.second == pinId) {
+                tapWireSource = null
+              } else {
+                onAddWire(src.first, src.second, comp.id, pinId)
+                tapWireSource = null
+              }
+            },
+          )
+        }
       }
     }
   }

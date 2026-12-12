@@ -47,6 +47,11 @@ enum class ComponentType(
   TAILLIGHT("Tail / Brake Light", "TAILLIGHT", ComponentCategory.LIGHTING_LOADS, 150f, 106f),
   TURN_SIGNAL_L("Left Turn Signal", "SIG L", ComponentCategory.LIGHTING_LOADS, 136f, 88f),
   TURN_SIGNAL_R("Right Turn Signal", "SIG R", ComponentCategory.LIGHTING_LOADS, 136f, 88f),
+  SIGNAL_INDICATOR_L("Left Signal Indicator", "IND L", ComponentCategory.LIGHTING_LOADS, 140f, 92f),
+  SIGNAL_INDICATOR_R("Right Signal Indicator", "IND R", ComponentCategory.LIGHTING_LOADS, 140f, 92f),
+  SIGNAL_INDICATOR("Dual Signal Indicator", "SIG IND", ComponentCategory.LIGHTING_LOADS, 148f, 96f),
+  DASHBOARD_LIGHT("Dashboard Light", "DASH LT", ComponentCategory.LIGHTING_LOADS, 148f, 98f),
+  HIGH_BEAM_INDICATOR("Hi Beam Indicator", "HI IND", ComponentCategory.LIGHTING_LOADS, 148f, 94f),
   HORN("12V Horn", "HORN", ComponentCategory.LIGHTING_LOADS, 138f, 92f),
   DUAL_HORN("Dual Horn (Hi/Lo)", "DUAL HORN", ComponentCategory.LIGHTING_LOADS, 152f, 108f),
 
@@ -101,6 +106,33 @@ enum class WireColor(
   YELLOW_RED("Yel/Red (Start)", "Y/R", 0xFFFACC15, 0xFFEF4444),
   WHITE_BLUE("Wht/Blu (Charge)", "W/BL", 0xFFE2E8F0, 0xFF3B82F6),
   ORANGE_WHITE("Org/Wht (Sig/Ign)", "O/W", 0xFFF97316, 0xFFF8FAFC),
+}
+
+enum class WireGauge(
+  val displayName: String,
+  val shortLabel: String,
+  val mm2: Float,
+  val maxAmps: Float,
+  val ohmsPerMeter: Float,
+  val strokeScale: Float,
+) {
+  AWG_20("20 AWG (0.5mm²)", "20 AWG", 0.50f, 5.0f, 0.0360f, 0.78f),
+  AWG_18("18 AWG (0.85mm²)", "18 AWG", 0.85f, 9.0f, 0.0220f, 1.00f),
+  AWG_16("16 AWG (1.25mm²)", "16 AWG", 1.25f, 15.0f, 0.0150f, 1.18f),
+  AWG_14("14 AWG (2.0mm²)", "14 AWG", 2.00f, 22.0f, 0.0095f, 1.38f),
+  AWG_12("12 AWG (3.5mm²)", "12 AWG", 3.50f, 32.0f, 0.0058f, 1.60f),
+  AWG_8("8 AWG (8.0mm²)", "8 AWG", 8.00f, 65.0f, 0.0022f, 1.95f);
+
+  companion object {
+    fun recommendedForAmps(amps: Float): WireGauge = when {
+      amps <= 4.0f -> AWG_20
+      amps <= 7.5f -> AWG_18
+      amps <= 12.5f -> AWG_16
+      amps <= 18.5f -> AWG_14
+      amps <= 28.0f -> AWG_12
+      else -> AWG_8
+    }
+  }
 }
 
 data class PinDefinition(
@@ -184,6 +216,14 @@ enum class MultimeterMode(val shortLabel: String, val unitLabel: String, val dis
   FREQUENCY("Hz", "Hz", "Frequency / RPM"),
 }
 
+enum class LightWattageSlot {
+  SINGLE,
+  LOW_BEAM,
+  HIGH_BEAM,
+  TAIL,
+  BRAKE,
+}
+
 @JsonClass(generateAdapter = true)
 data class PlacedComponent(
   val id: String,
@@ -207,6 +247,10 @@ data class PlacedComponent(
   val regulatorType: RegulatorType = RegulatorType.FULL_WAVE_SHUNT,
   val lightTech: LightTechnology = LightTechnology.BULB,
   val customWattage: Int? = null,
+  val customLowWattage: Int? = null,
+  val customHighWattage: Int? = null,
+  val customTailWattage: Int? = null,
+  val customBrakeWattage: Int? = null,
   val flasherType: FlasherType = FlasherType.LED_ELECTRONIC,
   val timerDelaySec: Float = 3.0f,
   val currentGear: Int = 0,
@@ -216,26 +260,60 @@ data class PlacedComponent(
   val fuseRatingAmps: Int = 15,
   val fuseBlown: Boolean = false,
   val batteryChargePct: Float = 92f,
+  val groupId: String? = null,
+  val groupName: String? = null,
 ) {
   fun effectiveWattage(): Int = customWattage ?: LightWattageCatalog.defaultWattage(type, lightTech)
+
+  fun effectiveLowWattage(): Int =
+    customLowWattage
+      ?: customWattage?.let {
+        val ratio = if (type == ComponentType.AUX_LIGHT) 0.6f else 0.85f
+        kotlin.math.round(it * ratio).toInt().coerceAtLeast(1)
+      }
+      ?: LightWattageCatalog.defaultLowWattage(type, lightTech)
+
+  fun effectiveHighWattage(): Int =
+    customHighWattage ?: customWattage ?: LightWattageCatalog.defaultHighWattage(type, lightTech)
+
+  fun effectiveTailWattage(): Int =
+    customTailWattage
+      ?: customWattage?.let { kotlin.math.round(it * 0.25f).toInt().coerceAtLeast(1) }
+      ?: LightWattageCatalog.defaultTailWattage(lightTech)
+
+  fun effectiveBrakeWattage(): Int =
+    customBrakeWattage ?: customWattage ?: LightWattageCatalog.defaultBrakeWattage(lightTech)
 }
 
 object LightWattageCatalog {
   fun defaultWattage(type: ComponentType, tech: LightTechnology): Int = when (type) {
-    ComponentType.HEADLIGHT -> if (tech == LightTechnology.LED) 18 else 35
+    ComponentType.HEADLIGHT -> if (tech == LightTechnology.LED) 25 else 35
     ComponentType.AUX_LIGHT -> if (tech == LightTechnology.LED) 25 else 45
     ComponentType.TAILLIGHT -> if (tech == LightTechnology.LED) 5 else 21
     ComponentType.TURN_SIGNAL_L, ComponentType.TURN_SIGNAL_R -> if (tech == LightTechnology.LED) 2 else 10
+    ComponentType.SIGNAL_INDICATOR_L,
+    ComponentType.SIGNAL_INDICATOR_R,
+    ComponentType.SIGNAL_INDICATOR,
+    ComponentType.DASHBOARD_LIGHT,
+    ComponentType.HIGH_BEAM_INDICATOR -> if (tech == LightTechnology.LED) 2 else 3
     else -> 12
   }
 
-  fun presetWattages(type: ComponentType): List<Int> = when (type) {
-    ComponentType.HEADLIGHT -> listOf(12, 18, 25, 35, 55, 65, 100)
-    ComponentType.AUX_LIGHT -> listOf(10, 18, 25, 40, 55, 80)
-    ComponentType.TAILLIGHT -> listOf(2, 5, 10, 18, 21, 27)
-    ComponentType.TURN_SIGNAL_L, ComponentType.TURN_SIGNAL_R -> listOf(1, 2, 5, 10, 15, 21)
-    else -> listOf(5, 10, 20, 35)
+  fun defaultLowWattage(type: ComponentType, tech: LightTechnology): Int = when (type) {
+    ComponentType.HEADLIGHT -> if (tech == LightTechnology.LED) 18 else 35
+    ComponentType.AUX_LIGHT -> if (tech == LightTechnology.LED) 15 else 27
+    else -> defaultWattage(type, tech)
   }
+
+  fun defaultHighWattage(type: ComponentType, tech: LightTechnology): Int = when (type) {
+    ComponentType.HEADLIGHT -> if (tech == LightTechnology.LED) 25 else 35
+    ComponentType.AUX_LIGHT -> if (tech == LightTechnology.LED) 25 else 45
+    else -> defaultWattage(type, tech)
+  }
+
+  fun defaultTailWattage(tech: LightTechnology): Int = if (tech == LightTechnology.LED) 2 else 5
+
+  fun defaultBrakeWattage(tech: LightTechnology): Int = if (tech == LightTechnology.LED) 5 else 21
 }
 
 @JsonClass(generateAdapter = true)
@@ -246,6 +324,7 @@ data class WireConnection(
   val toComponentId: String,
   val toPinId: String,
   val wireColor: WireColor = WireColor.RED,
+  val gauge: WireGauge = WireGauge.AWG_18,
 )
 
 @JsonClass(generateAdapter = true)
@@ -433,6 +512,27 @@ object ComponentPinCatalog {
     )
     ComponentType.TURN_SIGNAL_R -> listOf(
       PinDefinition("POS", "R+", PinSide.LEFT, 0.45f, WireColor.LIGHT_BLUE),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.SIGNAL_INDICATOR_L -> listOf(
+      PinDefinition("POS", "L+", PinSide.LEFT, 0.45f, WireColor.ORANGE),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.SIGNAL_INDICATOR_R -> listOf(
+      PinDefinition("POS", "R+", PinSide.LEFT, 0.45f, WireColor.LIGHT_BLUE),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.SIGNAL_INDICATOR -> listOf(
+      PinDefinition("L_IN", "L+", PinSide.LEFT, 0.30f, WireColor.ORANGE),
+      PinDefinition("R_IN", "R+", PinSide.LEFT, 0.70f, WireColor.LIGHT_BLUE),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.DASHBOARD_LIGHT -> listOf(
+      PinDefinition("PWR", "ILLUM", PinSide.LEFT, 0.45f, WireColor.BROWN),
+      PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+    )
+    ComponentType.HIGH_BEAM_INDICATOR -> listOf(
+      PinDefinition("IN", "HI+", PinSide.LEFT, 0.45f, WireColor.BLUE),
       PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
     )
     ComponentType.HEADLIGHT_SWITCH -> listOf(

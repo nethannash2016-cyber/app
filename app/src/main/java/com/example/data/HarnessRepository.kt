@@ -40,6 +40,32 @@ class HarnessRepository(private val dao: SavedHarnessDao) {
     }
   }
 
+  private val harnessAdapter = moshi.adapter(HarnessDocument::class.java)
+
+  fun exportHarnessToJson(document: HarnessDocument): String {
+    return harnessAdapter.indent("  ").toJson(document)
+  }
+
+  fun importHarnessFromJson(rawJson: String): Result<HarnessDocument> = runCatching {
+    val trimmed = rawJson.trim()
+    require(trimmed.isNotEmpty()) { "JSON text is empty" }
+    val parsed = harnessAdapter.fromJson(trimmed)
+      ?: throw IllegalArgumentException("Could not parse harness document")
+    require(parsed.components.isNotEmpty() || parsed.wires.isEmpty()) {
+      "Imported wiring has invalid component references"
+    }
+    val validCompIds = parsed.components.map { it.id }.toSet()
+    val validWires = parsed.wires.filter {
+      it.fromComponentId in validCompIds && it.toComponentId in validCompIds
+    }
+    parsed.copy(
+      name = parsed.name.trim().ifEmpty { "Imported Harness" },
+      description = parsed.description.trim().ifEmpty { "Imported motorcycle wiring diagram" },
+      bikeStyle = parsed.bikeStyle.trim().ifEmpty { "Imported Build" },
+      wires = validWires,
+    )
+  }
+
   suspend fun saveHarness(document: HarnessDocument) {
     val entity = SavedHarnessEntity(
       id = document.id,

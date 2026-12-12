@@ -1,6 +1,10 @@
 package com.example
 
 import com.example.data.HarnessPresets
+import com.example.data.HarnessRepository
+import com.example.data.SavedHarnessDao
+import com.example.data.SavedHarnessEntity
+import com.example.model.BeamSwitchState
 import com.example.model.CdiMode
 import com.example.model.ComponentPinCatalog
 import com.example.model.ComponentType
@@ -9,6 +13,7 @@ import com.example.model.GearShiftPress
 import com.example.model.GearboxMaxMode
 import com.example.model.IgnitionKeyState
 import com.example.model.LightTechnology
+import com.example.model.LightWattageSlot
 import com.example.model.MultimeterMode
 import com.example.model.PlacedComponent
 import com.example.model.RegulatorType
@@ -16,10 +21,16 @@ import com.example.model.SignalSwitchState
 import com.example.model.StatorType
 import com.example.model.WireColor
 import com.example.model.WireConnection
+import com.example.model.WireGauge
 import com.example.sim.MotorcycleCircuitSolver
+import com.example.sim.WireHealthStatus
+import com.example.ui.EditorMode
 import com.example.ui.MotoWireViewModel
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -931,5 +942,384 @@ class CircuitSolverTest {
       0.1f,
     )
     assertFalse("6-pin AC CDI KILL pin must suppress spark", sixAcKilled.isSparkFiring)
+  }
+
+  @Test
+  fun `per-wire branch current isolates starter cable from parallel fuse wire`() {
+    val base = HarnessPresets.classicAcCdiCommuter()
+    val crankingComps = base.components.map {
+      if (it.id == "start_btn") it.copy(buttonPressed = true) else it
+    }
+    val snap = MotorcycleCircuitSolver.solve(crankingComps, base.wires, 420f, true, 0.1f)
+
+    val starterCable = snap.wireStates["w9"]
+    val starterOutCable = snap.wireStates["w21c"]
+    val fuseWire = snap.wireStates["w8"]
+    assertTrue("Starter 8 AWG feed cable must carry ~42A during crank (was ${starterCable?.currentAmps})", (starterCable?.currentAmps ?: 0f) >= 40f)
+    assertTrue("Starter 8 AWG motor cable must carry ~42A during crank (was ${starterOutCable?.currentAmps})", (starterOutCable?.currentAmps ?: 0f) >= 40f)
+    assertEquals(WireGauge.AWG_8, starterCable?.gauge)
+    assertTrue("8 AWG cable should stay safe during 42A crank", starterCable?.healthStatus in setOf(WireHealthStatus.WARM, WireHealthStatus.OK))
+    assertTrue("Parallel 14 AWG fuse wire must isolate accessory draw (< 6A, was ${fuseWire?.currentAmps})", (fuseWire?.currentAmps ?: 99f) < 6.0f)
+    assertEquals(WireHealthStatus.OK, fuseWire?.healthStatus)
+  }
+
+  @Test
+  fun `undersized 20 AWG wire flags thermal overload and upgrading to 8 AWG resolves it`() {
+    val comps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, "Batt", 0f, 0f),
+      PlacedComponent("mtr", ComponentType.STARTER_MOTOR, "Starter", 220f, 0f),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, "GND", 110f, 200f),
+    )
+    val thinWires = listOf(
+      WireConnection("w_bat_gnd", "b", "NEG", "gnd", "GND", WireColor.GREEN, WireGauge.AWG_8),
+      WireConnection("w_thin_pos", "b", "POS", "mtr", "POS", WireColor.RED, WireGauge.AWG_20),
+      WireConnection("w_mtr_gnd", "mtr", "GND", "gnd", "GND", WireColor.GREEN, WireGauge.AWG_8),
+    )
+    val hotSnap = MotorcycleCircuitSolver.solve(comps, thinWires, 0f, false, 0.1f)
+    val thinState = hotSnap.wireStates["w_thin_pos"]!!
+    assertEquals(WireHealthStatus.OVERLOAD_CRITICAL, thinState.healthStatus)
+    assertTrue("20 AWG at 42A must compute high estimated temp", thinState.estimatedTempC > 120f)
+    assertEquals(WireGauge.AWG_8, thinState.recommendedGauge)
+
+    // Upgrading the undersized wire to 8 AWG resolves the overload
+    val thickWires = thinWires.map {
+      if (it.id == "w_thin_pos") it.copy(gauge = WireGauge.AWG_8) else it
+    }
+    val coolSnap = MotorcycleCircuitSolver.solve(comps, thickWires, 0f, false, 0.1f)
+    val thickState = coolSnap.wireStates["w_thin_pos"]!!
+    assertEquals(WireHealthStatus.WARM, thickState.healthStatus)
+    assertTrue("8 AWG temp must stay cool (<60C, was ${thickState.estimatedTempC})", thickState.estimatedTempC < 60f)
+  }
+
+  @Test
+  fun `wire analysis detects open ground, raw ac to dc battery, dead short, and blown fuse per wire`() {
+    // 1. Missing Ground on Horn + Raw Stator AC wired to Battery POS
+    val comps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, "Batt", 0f, 0f),
+      PlacedComponent("st", ComponentType.STATOR_COIL, "Stator", 0f, 160f),
+      PlacedComponent("horn", ComponentType.HORN, "Horn", 240f, 0f),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, "GND", 120f, 280f),
+    )
+    val issueWires = listOf(
+      WireConnection("w_b_gnd", "b", "NEG", "gnd", "GND", WireColor.GREEN, WireGauge.AWG_8),
+      WireConnection("w_st_gnd", "st", "GND", "gnd", "GND", WireColor.GREEN, WireGauge.AWG_16),
+      WireConnection("w_horn_pwr", "b", "POS", "horn", "IN", WireColor.PINK, WireGauge.AWG_16), // horn GND missing!
+      WireConnection("w_raw_ac", "st", "AC_OUT", "b", "POS", WireColor.YELLOW, WireGauge.AWG_14), // raw AC on battery!
+    )
+    val issueSnap = MotorcycleCircuitSolver.solve(comps, issueWires, 1800f, false, 0.1f)
+    assertEquals(WireHealthStatus.WIRING_ISSUE, issueSnap.wireStates["w_horn_pwr"]?.healthStatus)
+    assertTrue(issueSnap.wireStates["w_horn_pwr"]?.analysisTitle?.contains("Missing Ground") == true)
+    assertEquals(WireHealthStatus.WIRING_ISSUE, issueSnap.wireStates["w_raw_ac"]?.healthStatus)
+    assertTrue(issueSnap.wireStates["w_raw_ac"]?.analysisTitle?.contains("Raw Stator AC") == true)
+
+    // 2. Dead Short directly across Battery + Blown Fuse wire
+    val shortComps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, "Batt", 0f, 0f),
+      PlacedComponent("f", ComponentType.MAIN_FUSE, "5A Fuse", 120f, 0f, fuseRatingAmps = 5, fuseBlown = true),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, "GND", 120f, 200f),
+    )
+    val shortWires = listOf(
+      WireConnection("w_b_neg", "b", "NEG", "gnd", "GND", WireColor.GREEN, WireGauge.AWG_8),
+      WireConnection("w_short", "b", "POS", "gnd", "GND", WireColor.RED, WireGauge.AWG_16),
+      WireConnection("w_fuse_in", "b", "POS", "f", "IN", WireColor.RED, WireGauge.AWG_14),
+    )
+    val shortSnap = MotorcycleCircuitSolver.solve(shortComps, shortWires, 0f, false, 0.1f)
+    assertEquals(WireHealthStatus.SHORT_CIRCUIT, shortSnap.wireStates["w_short"]?.healthStatus)
+    assertTrue(shortSnap.wireStates["w_short"]?.analysisTitle?.contains("DEAD SHORT") == true)
+    // w_fuse_in sits on the shorted POS rail (or blown fuse) and must NOT pretend to be OK
+    assertEquals(WireHealthStatus.WIRING_ISSUE, shortSnap.wireStates["w_fuse_in"]?.healthStatus)
+  }
+
+  private fun createFakeRepo(): HarnessRepository {
+    val flow = MutableStateFlow<List<SavedHarnessEntity>>(emptyList())
+    val dao = object : SavedHarnessDao {
+      override fun observeAllHarnesses(): Flow<List<SavedHarnessEntity>> = flow
+      override suspend fun upsertHarness(entity: SavedHarnessEntity) {
+        flow.value = flow.value.filterNot { it.id == entity.id } + entity
+      }
+      override suspend fun deleteHarnessById(id: String) {
+        flow.value = flow.value.filterNot { it.id == id }
+      }
+    }
+    return HarnessRepository(dao)
+  }
+
+  @Test
+  fun `signal indicator, dashboard light, and hi-beam indicator illuminate independently and require ground`() {
+    val comps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, "Batt", 0f, 0f),
+      PlacedComponent("swL", ComponentType.TOGGLE_SWITCH, "Left Sw", 120f, 0f, switchClosed = true),
+      PlacedComponent("swR", ComponentType.TOGGLE_SWITCH, "Right Sw", 120f, 120f, switchClosed = false),
+      PlacedComponent("swHi", ComponentType.TOGGLE_SWITCH, "Hi Sw", 120f, 240f, switchClosed = true),
+      PlacedComponent("sigInd", ComponentType.SIGNAL_INDICATOR, "Sig Ind", 300f, 0f, lightTech = LightTechnology.LED),
+      PlacedComponent("dashLt", ComponentType.DASHBOARD_LIGHT, "Dash", 300f, 140f, lightTech = LightTechnology.LED),
+      PlacedComponent("hiInd", ComponentType.HIGH_BEAM_INDICATOR, "Hi Ind", 300f, 280f, lightTech = LightTechnology.LED),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, "GND", 160f, 400f),
+    )
+    val wires = listOf(
+      WireConnection("w1", "b", "NEG", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w2", "b", "POS", "swL", "IN", WireColor.RED),
+      WireConnection("w3", "b", "POS", "swR", "IN", WireColor.RED),
+      WireConnection("w4", "b", "POS", "swHi", "IN", WireColor.RED),
+      WireConnection("w5", "swL", "OUT", "sigInd", "L_IN", WireColor.ORANGE),
+      WireConnection("w6", "swR", "OUT", "sigInd", "R_IN", WireColor.LIGHT_BLUE),
+      WireConnection("w7", "sigInd", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w8", "b", "POS", "dashLt", "PWR", WireColor.BROWN),
+      WireConnection("w9", "dashLt", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w10", "swHi", "OUT", "hiInd", "IN", WireColor.BLUE),
+      WireConnection("w11", "hiInd", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+
+    val leftOnlySnap = MotorcycleCircuitSolver.solve(comps, wires, 0f, false, 0.1f)
+    val sigStateL = leftOnlySnap.componentStates["sigInd"]!!
+    assertTrue("Left arrow must light when L_IN powered", sigStateL.lowBeamActive)
+    assertFalse("Right arrow must stay dark when R_IN unpowered", sigStateL.highBeamActive)
+    assertTrue("Dashboard light must glow when PWR + GND wired", leftOnlySnap.componentStates["dashLt"]?.isEnergized == true)
+    assertTrue("Hi-Beam indicator must light when IN + GND wired", leftOnlySnap.componentStates["hiInd"]?.highBeamActive == true)
+
+    val bothComps = comps.map { if (it.id == "swR") it.copy(switchClosed = true) else it }
+    val hazardSnap = MotorcycleCircuitSolver.solve(bothComps, wires, 0f, false, 0.1f)
+    assertTrue(hazardSnap.componentStates["sigInd"]?.lowBeamActive == true)
+    assertTrue(hazardSnap.componentStates["sigInd"]?.highBeamActive == true)
+
+    // Removing GND from indicators turns them OFF
+    val noGndWires = wires.filterNot { it.id in setOf("w7", "w9", "w11") }
+    val noGndSnap = MotorcycleCircuitSolver.solve(bothComps, noGndWires, 0f, false, 0.1f)
+    assertFalse("Signal indicator needs GND", noGndSnap.componentStates["sigInd"]?.isEnergized == true)
+    assertFalse("Dash light needs GND", noGndSnap.componentStates["dashLt"]?.isEnergized == true)
+    assertFalse("Hi-beam indicator needs GND", noGndSnap.componentStates["hiInd"]?.isEnergized == true)
+  }
+
+  @Test
+  fun `custom street tracker prebuild sparks, drives tachometer, and lights all dashboard indicators`() {
+    val prebuild = HarnessPresets.customStreetTrackerPrebuild()
+    assertTrue("Prebuild must contain grouped parts", prebuild.components.any { it.groupId != null })
+
+    val snap = MotorcycleCircuitSolver.solve(prebuild.components, prebuild.wires, 3200f, false, 0.15f)
+    assertTrue("Street Tracker prebuild must fire spark", snap.isSparkFiring)
+    assertEquals("3200", snap.componentStates["tach"]?.meterPrimaryText)
+    assertTrue("Left signal indicator must blink", snap.componentStates["sig_ind_l"]?.flasherOn == true)
+    assertFalse("Right signal indicator must stay dark when switch is LEFT", snap.componentStates["sig_ind_r"]?.flasherOn == true)
+    assertTrue("Hi beam indicator must glow on HIGH", snap.componentStates["hi_ind"]?.highBeamActive == true)
+    assertTrue("Dashboard backlight must glow", snap.componentStates["dash_lt"]?.isEnergized == true)
+  }
+
+  @Test
+  fun `json export and import roundtrip preserves indicator types, wire gauges, custom wattages, and group metadata`() {
+    val repo = createFakeRepo()
+    val base = HarnessPresets.customStreetTrackerPrebuild()
+    val original = base.copy(
+      components = base.components.map { c ->
+        if (c.id == "headlight") c.copy(customLowWattage = 18, customHighWattage = 55) else c
+      }
+    )
+    val json = repo.exportHarnessToJson(original)
+
+    val parsedResult = repo.importHarnessFromJson(json)
+    assertTrue("Valid exported JSON must import cleanly", parsedResult.isSuccess)
+    val parsed = parsedResult.getOrThrow()
+    assertEquals(original.name, parsed.name)
+    assertEquals(original.components.size, parsed.components.size)
+    assertEquals(original.wires.size, parsed.wires.size)
+    assertEquals("Cockpit", parsed.components.first { it.id == "sig_ind_l" }.groupName)
+    assertEquals("Cockpit", parsed.components.first { it.id == "sig_ind_r" }.groupName)
+    val parsedHeadlight = parsed.components.first { it.id == "headlight" }
+    assertEquals(18, parsedHeadlight.effectiveLowWattage())
+    assertEquals(55, parsedHeadlight.effectiveHighWattage())
+    assertEquals(WireGauge.AWG_8, parsed.wires.first { it.id == "st10" }.gauge)
+
+    assertTrue("Empty JSON must fail cleanly", repo.importHarnessFromJson("   ").isFailure)
+    assertTrue("Malformed JSON must fail cleanly", repo.importHarnessFromJson("{bad json").isFailure)
+  }
+
+  @Test
+  fun `group mode multi-select, move together, group naming, alignment, duplication, and prebuild insertion work`() {
+    val vm = MotoWireViewModel(createFakeRepo())
+    val prebuilds = HarnessPresets.allPrebuildAssemblies()
+    assertTrue("Expected >= 6 modular prebuilds", prebuilds.size >= 6)
+
+    val starterPack = prebuilds.first { it.id == "pb_starter_pack" }
+    vm.insertPrebuildAssembly(starterPack, targetWorldX = 200f, targetWorldY = 200f)
+
+    val docAfterInsert = vm.activeDocument.value
+    assertEquals(starterPack.components.size, docAfterInsert.components.size)
+    assertEquals(starterPack.wires.size, docAfterInsert.wires.size)
+    assertTrue(docAfterInsert.components.all { it.groupId != null && it.groupName == starterPack.name })
+    assertEquals(starterPack.components.size, vm.groupSelectionIds.value.size)
+
+    // Switch to Group mode and drag whole selection together by (+40, +20)
+    vm.setEditorMode(EditorMode.GROUP)
+    val firstCompBefore = vm.activeDocument.value.components.first()
+    val secondCompBefore = vm.activeDocument.value.components[1]
+    vm.moveComponent(firstCompBefore.id, 40f, 20f, snap = true)
+    val firstCompAfter = vm.activeDocument.value.components.first { it.id == firstCompBefore.id }
+    val secondCompAfter = vm.activeDocument.value.components.first { it.id == secondCompBefore.id }
+    assertEquals(firstCompBefore.x + 40f, firstCompAfter.x, 0.1f)
+    assertEquals(secondCompBefore.x + 40f, secondCompAfter.x, 0.1f)
+    assertEquals(secondCompBefore.y + 20f, secondCompAfter.y, 0.1f)
+
+    // Align row & duplicate with internal wires
+    vm.alignGroupSelection(alignRow = true)
+    val rowYs = vm.activeDocument.value.components.map { it.y }.distinct()
+    assertEquals("Align Row must place all selected components on same Y coordinate", 1, rowYs.size)
+
+    vm.duplicateGroupSelection()
+    assertEquals(starterPack.components.size * 2, vm.activeDocument.value.components.size)
+    assertEquals(starterPack.wires.size * 2, vm.activeDocument.value.wires.size)
+
+    // Rename group & ungroup
+    vm.groupSelectedComponents("Cloned Starter")
+    assertTrue(vm.groupSelectionIds.value.all { id ->
+      vm.activeDocument.value.components.first { it.id == id }.groupName == "Cloned Starter"
+    })
+    vm.ungroupSelected()
+    assertTrue(vm.groupSelectionIds.value.all { id ->
+      vm.activeDocument.value.components.first { it.id == id }.groupId == null
+    })
+  }
+
+  @Test
+  fun `separate left and right signal indicators light independently and require ground`() {
+    val comps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, "Batt", 0f, 0f),
+      PlacedComponent("swL", ComponentType.TOGGLE_SWITCH, "Left Sw", 120f, 0f, switchClosed = true),
+      PlacedComponent("swR", ComponentType.TOGGLE_SWITCH, "Right Sw", 120f, 120f, switchClosed = false),
+      PlacedComponent("indL", ComponentType.SIGNAL_INDICATOR_L, "Ind L", 300f, 0f, lightTech = LightTechnology.LED, customWattage = 6),
+      PlacedComponent("indR", ComponentType.SIGNAL_INDICATOR_R, "Ind R", 300f, 120f, lightTech = LightTechnology.LED, customWattage = 6),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, "GND", 160f, 260f),
+    )
+    val wires = listOf(
+      WireConnection("w1", "b", "NEG", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w2", "b", "POS", "swL", "IN", WireColor.RED),
+      WireConnection("w3", "b", "POS", "swR", "IN", WireColor.RED),
+      WireConnection("w4", "swL", "OUT", "indL", "POS", WireColor.ORANGE),
+      WireConnection("w5", "indL", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w6", "swR", "OUT", "indR", "POS", WireColor.LIGHT_BLUE),
+      WireConnection("w7", "indR", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+
+    val leftSnap = MotorcycleCircuitSolver.solve(comps, wires, 0f, false, 0.1f)
+    assertTrue("Left indicator must light when POS + GND powered", leftSnap.componentStates["indL"]?.flasherOn == true)
+    assertFalse("Right indicator must remain off", leftSnap.componentStates["indR"]?.flasherOn == true)
+    assertTrue((leftSnap.componentStates["indL"]?.currentAmps ?: 0f) > 0.4f)
+
+    val noGndSnap = MotorcycleCircuitSolver.solve(comps, wires.filterNot { it.id == "w5" }, 0f, false, 0.1f)
+    assertFalse("Left indicator without GND must not energize", noGndSnap.componentStates["indL"]?.isEnergized == true)
+  }
+
+  @Test
+  fun `manual LO and HI wattage on headlight and aux light drive distinct currents`() {
+    val comps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, "Batt", 0f, 0f),
+      PlacedComponent("beam", ComponentType.HEADLIGHT_SWITCH, "Beam", 120f, 0f, beamSwitchState = BeamSwitchState.LOW),
+      PlacedComponent(
+        "hl",
+        ComponentType.HEADLIGHT,
+        "Headlight",
+        260f,
+        0f,
+        lightTech = LightTechnology.BULB,
+        customLowWattage = 15,
+        customHighWattage = 60,
+      ),
+      PlacedComponent(
+        "aux",
+        ComponentType.AUX_LIGHT,
+        "Aux",
+        260f,
+        140f,
+        lightTech = LightTechnology.LED,
+        customLowWattage = 12,
+        customHighWattage = 48,
+      ),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, "GND", 140f, 260f),
+    )
+    val wires = listOf(
+      WireConnection("w1", "b", "NEG", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w2", "b", "POS", "beam", "IN", WireColor.RED),
+      WireConnection("w3", "beam", "LO", "hl", "LO", WireColor.WHITE),
+      WireConnection("w4", "beam", "HI", "hl", "HI", WireColor.BLUE),
+      WireConnection("w5", "hl", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w6", "beam", "LO", "aux", "LO", WireColor.WHITE),
+      WireConnection("w7", "beam", "HI", "aux", "HI", WireColor.BLUE),
+      WireConnection("w8", "aux", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+
+    val loSnap = MotorcycleCircuitSolver.solve(comps, wires, 0f, false, 0.1f)
+    val hlLoAmps = loSnap.componentStates["hl"]!!.currentAmps
+    val auxLoAmps = loSnap.componentStates["aux"]!!.currentAmps
+    assertTrue("15W LO headlight should draw ~1.3A, got $hlLoAmps", hlLoAmps in 1.0f..1.6f)
+    assertTrue("12W LO aux LED should draw ~0.95A, got $auxLoAmps", auxLoAmps in 0.7f..1.2f)
+
+    val hiComps = comps.map { if (it.id == "beam") it.copy(beamSwitchState = BeamSwitchState.HIGH) else it }
+    val hiSnap = MotorcycleCircuitSolver.solve(hiComps, wires, 0f, false, 0.1f)
+    val hlHiAmps = hiSnap.componentStates["hl"]!!.currentAmps
+    val auxHiAmps = hiSnap.componentStates["aux"]!!.currentAmps
+    assertTrue("60W HI headlight should draw ~5A (>3x LO), got $hlHiAmps", hlHiAmps > hlLoAmps * 3.0f)
+    assertTrue("48W HI aux LED should draw ~3.8A (>3x LO), got $auxHiAmps", auxHiAmps > auxLoAmps * 3.0f)
+  }
+
+  @Test
+  fun `manual TAIL and BRAKE wattage on taillight drive distinct currents`() {
+    val comps = listOf(
+      PlacedComponent("b", ComponentType.BATTERY_12V, "Batt", 0f, 0f),
+      PlacedComponent("brk", ComponentType.BRAKE_SWITCH, "Brake", 120f, 100f, brakePressed = false),
+      PlacedComponent(
+        "tail",
+        ComponentType.TAILLIGHT,
+        "Tail",
+        280f,
+        40f,
+        lightTech = LightTechnology.BULB,
+        customTailWattage = 3,
+        customBrakeWattage = 28,
+      ),
+      PlacedComponent("gnd", ComponentType.GROUND_BUS, "GND", 140f, 220f),
+    )
+    val wires = listOf(
+      WireConnection("w1", "b", "NEG", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w2", "b", "POS", "tail", "TAIL", WireColor.BROWN),
+      WireConnection("w3", "b", "POS", "brk", "IN", WireColor.BLACK),
+      WireConnection("w4", "brk", "OUT", "tail", "BRAKE", WireColor.GREEN_YELLOW),
+      WireConnection("w5", "tail", "GND", "gnd", "GND", WireColor.GREEN),
+    )
+
+    val tailOnlySnap = MotorcycleCircuitSolver.solve(comps, wires, 0f, false, 0.1f)
+    val tailAmps = tailOnlySnap.componentStates["tail"]!!.currentAmps
+    assertTrue("3W tail should draw ~0.26A, got $tailAmps", tailAmps in 0.15f..0.4f)
+
+    val brakeComps = comps.map { if (it.id == "brk") it.copy(brakePressed = true) else it }
+    val brakeSnap = MotorcycleCircuitSolver.solve(brakeComps, wires, 0f, false, 0.1f)
+    val brakeAmps = brakeSnap.componentStates["tail"]!!.currentAmps
+    assertTrue("3W tail + 28W brake should draw ~2.6A, got $brakeAmps", brakeAmps > 2.1f)
+  }
+
+  @Test
+  fun `viewModel setLightChannelWattage updates single, LO, HI, TAIL, and BRAKE slots`() {
+    val vm = MotoWireViewModel(createFakeRepo())
+    vm.addComponent(ComponentType.HEADLIGHT, 100f, 100f)
+    vm.addComponent(ComponentType.TAILLIGHT, 220f, 100f)
+    vm.addComponent(ComponentType.SIGNAL_INDICATOR_L, 340f, 100f)
+
+    val hlId = vm.activeDocument.value.components.first { it.type == ComponentType.HEADLIGHT }.id
+    val tailId = vm.activeDocument.value.components.first { it.type == ComponentType.TAILLIGHT }.id
+    val indId = vm.activeDocument.value.components.first { it.type == ComponentType.SIGNAL_INDICATOR_L }.id
+
+    vm.setLightChannelWattage(hlId, LightWattageSlot.LOW_BEAM, 22)
+    vm.setLightChannelWattage(hlId, LightWattageSlot.HIGH_BEAM, 65)
+    vm.setLightChannelWattage(tailId, LightWattageSlot.TAIL, 4)
+    vm.setLightChannelWattage(tailId, LightWattageSlot.BRAKE, 30)
+    vm.setLightChannelWattage(indId, LightWattageSlot.SINGLE, 9)
+
+    val docs = vm.activeDocument.value.components
+    val hl = docs.first { it.id == hlId }
+    val tail = docs.first { it.id == tailId }
+    val ind = docs.first { it.id == indId }
+
+    assertEquals(22, hl.effectiveLowWattage())
+    assertEquals(65, hl.effectiveHighWattage())
+    assertEquals(4, tail.effectiveTailWattage())
+    assertEquals(30, tail.effectiveBrakeWattage())
+    assertEquals(9, ind.effectiveWattage())
   }
 }

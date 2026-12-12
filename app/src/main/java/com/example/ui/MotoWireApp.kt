@@ -1,5 +1,7 @@
 package com.example.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -27,10 +29,12 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Cable
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.GroupWork
 import androidx.compose.material.icons.rounded.NoteAdd
 import androidx.compose.material.icons.rounded.OpenWith
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FloatingActionButton
@@ -38,11 +42,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -58,6 +64,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
@@ -74,15 +81,20 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.isActive
 import com.example.data.HarnessPresets
+import com.example.model.HarnessDocument
 import com.example.model.WireColor
+import com.example.model.WireGauge
 import com.example.ui.components.HarnessLibrarySheet
 import com.example.ui.components.OscilloscopeAndControlsDock
 import com.example.ui.components.PartsTraySheet
 import com.example.ui.components.SchematicCanvas
+import com.example.ui.components.WiringAnalysisSheet
 import com.example.ui.theme.BlueprintBorder
 import com.example.ui.theme.BlueprintSurface
 import com.example.ui.theme.BlueprintSurfaceElevated
 import com.example.ui.theme.BlueprintVoid
+import com.example.ui.theme.FaultCrimson
+import com.example.ui.theme.GroundEmerald
 import com.example.ui.theme.SparkAmber
 import com.example.ui.theme.SparkAmberGlow
 import com.example.ui.theme.TextPrimary
@@ -96,18 +108,67 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
   val editorMode by viewModel.editorMode.collectAsStateWithLifecycle()
   val selectedCompId by viewModel.selectedComponentId.collectAsStateWithLifecycle()
   val selectedWireId by viewModel.selectedWireId.collectAsStateWithLifecycle()
+  val groupSelectionIds by viewModel.groupSelectionIds.collectAsStateWithLifecycle()
   val wireColorChoice by viewModel.wireColorChoice.collectAsStateWithLifecycle()
+  val wireGaugeChoice by viewModel.wireGaugeChoice.collectAsStateWithLifecycle()
   val throttleRpm by viewModel.throttleRpm.collectAsStateWithLifecycle()
   val engineRunning by viewModel.engineRunning.collectAsStateWithLifecycle()
   val savedHarnesses by viewModel.savedHarnesses.collectAsStateWithLifecycle()
   val banner by viewModel.statusBanner.collectAsStateWithLifecycle()
   val displayRefreshHz by viewModel.displayRefreshHz.collectAsStateWithLifecycle()
 
+  val context = LocalContext.current
   val density = LocalDensity.current
   val view = LocalView.current
   val lifecycleOwner = LocalLifecycleOwner.current
   val animTimeState = remember { mutableFloatStateOf(0f) }
   val animTimeProvider = remember { { animTimeState.floatValue } }
+
+  var pendingExportDoc by remember { mutableStateOf<HarnessDocument?>(null) }
+  val importFileLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.OpenDocument(),
+  ) { uri ->
+    if (uri != null) {
+      val readResult = runCatching {
+        context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+          ?: throw IllegalStateException("Unable to open selected file")
+      }
+      readResult.fold(
+        onSuccess = { jsonText ->
+          if (jsonText.isBlank()) {
+            viewModel.notifyBanner("Import failed: selected JSON file is empty")
+          } else {
+            viewModel.importHarnessJson(jsonText, loadImmediately = true)
+          }
+        },
+        onFailure = { err ->
+          viewModel.notifyBanner("Import failed: ${err.message ?: "could not read file"}")
+        },
+      )
+    }
+  }
+  val exportFileLauncher = rememberLauncherForActivityResult(
+    contract = ActivityResultContracts.CreateDocument("application/json"),
+  ) { uri ->
+    val targetDoc = pendingExportDoc
+    pendingExportDoc = null
+    if (uri != null && targetDoc != null) {
+      val writeResult = runCatching {
+        val json = viewModel.exportHarnessJson(targetDoc)
+        val stream = context.contentResolver.openOutputStream(uri)
+          ?: throw IllegalStateException("Unable to open destination file")
+        stream.bufferedWriter(Charsets.UTF_8).use { it.write(json) }
+      }
+      writeResult.fold(
+        onSuccess = {
+          viewModel.notifyBanner("Exported \"${targetDoc.name}\" JSON")
+        },
+        onFailure = { err ->
+          viewModel.notifyBanner("Export failed: ${err.message ?: "could not write file"}")
+        },
+      )
+    }
+  }
 
   LaunchedEffect(lifecycleOwner, viewModel) {
     lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -145,6 +206,14 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
 
   var showPartsTray by remember { mutableStateOf(false) }
   var showLibrary by remember { mutableStateOf(false) }
+  var showAnalysis by remember { mutableStateOf(false) }
+  var showNameGroupDialog by remember { mutableStateOf(false) }
+
+  val namedGroups = remember(doc.components) {
+    doc.components.mapNotNull { c ->
+      c.groupId?.let { gid -> gid to (c.groupName ?: "Group") }
+    }.distinctBy { it.first }
+  }
 
   val snackbarHostState = remember { SnackbarHostState() }
   LaunchedEffect(banner) {
@@ -165,9 +234,21 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         bikeStyle = doc.bikeStyle,
         editorMode = editorMode,
         wireColorChoice = wireColorChoice,
+        wireGaugeChoice = wireGaugeChoice,
+        groupSelectionCount = groupSelectionIds.size,
+        namedGroups = namedGroups,
         canUndo = viewModel.canUndo(),
         onModeChange = viewModel::setEditorMode,
         onSelectWireColor = viewModel::setWireColorChoice,
+        onSelectWireGauge = viewModel::setWireGaugeChoice,
+        onCreateGroupClick = { showNameGroupDialog = true },
+        onUngroupClick = viewModel::ungroupSelected,
+        onAlignRowClick = { viewModel.alignGroupSelection(alignRow = true) },
+        onAlignColClick = { viewModel.alignGroupSelection(alignRow = false) },
+        onDuplicateGroupClick = viewModel::duplicateGroupSelection,
+        onDeleteGroupClick = viewModel::deleteGroupSelection,
+        onClearGroupSelection = viewModel::clearGroupSelection,
+        onSelectExistingGroup = viewModel::selectGroupById,
         onUndo = viewModel::undo,
         onNewBlank = {
           viewModel.newBlankHarness()
@@ -206,7 +287,7 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         onSetStatorType = viewModel::setStatorType,
         onSetRegulatorType = viewModel::setRegulatorType,
         onSetLightTech = viewModel::setLightTechnology,
-        onSetLightWattage = viewModel::setLightWattage,
+        onSetLightChannelWattage = viewModel::setLightChannelWattage,
         onSetFlasherType = viewModel::setFlasherType,
         onSetTimerDelay = viewModel::setTimerDelay,
         onSetGearboxMaxMode = viewModel::setGearboxMaxMode,
@@ -216,6 +297,8 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         onRenameComponent = viewModel::renameComponent,
         onThrottleChange = viewModel::setThrottleRpm,
         onSetWireColor = { wc -> viewModel.setWireColorChoice(wc) },
+        onSetWireGauge = { g -> viewModel.setWireGaugeChoice(g) },
+        onOpenAnalysis = { showAnalysis = true },
         onDeleteSelected = viewModel::deleteSelected,
       )
     },
@@ -243,6 +326,7 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         editorMode = editorMode,
         selectedComponentId = selectedCompId,
         selectedWireId = selectedWireId,
+        groupSelectionIds = groupSelectionIds,
         activeWireColorChoice = wireColorChoice,
         panOffset = panOffset,
         zoomScale = zoomScale,
@@ -252,6 +336,7 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         },
         onSelectComponent = viewModel::selectComponent,
         onSelectWire = viewModel::selectWire,
+        onToggleGroupMember = viewModel::toggleGroupSelection,
         onToggleComponentAction = viewModel::toggleComponentAction,
         onPushButtonPress = viewModel::setPushButtonPressed,
         onTriggerGearSwitch = viewModel::triggerGearUpDownSwitch,
@@ -281,7 +366,8 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
           ) {
             val hint = when (editorMode) {
               EditorMode.WIRE -> "Drag pin-to-pin (or tap 2 pins) to wire • Pick wire color above"
-              EditorMode.MOVE -> "Drag parts to arrange • Pinch/drag grid to pan & zoom"
+              EditorMode.MOVE -> "Drag parts or groups to arrange • Pinch/drag grid to pan & zoom"
+              EditorMode.GROUP -> "Tap parts to multi-select • Drag to move selection • Group, Align or Clone above"
               EditorMode.TEST -> "Tap/hold buttons & switches on diagram • Tap wires to probe"
             }
             Text(
@@ -373,6 +459,7 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
     HarnessLibrarySheet(
       activeDocument = doc,
       savedHarnesses = savedHarnesses,
+      groupSelectionCount = groupSelectionIds.size,
       onDismiss = { showLibrary = false },
       onNewBlank = {
         viewModel.newBlankHarness()
@@ -385,7 +472,76 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         zoomScale = if (selected.components.size > 6) 0.56f else 0.85f
       },
       onSaveCurrent = viewModel::saveCurrentHarness,
+      onSaveAsCustomPrebuild = viewModel::saveSelectionAsCustomPrebuild,
+      onInsertPrebuild = { prebuild ->
+        val pxPerDp = density.density * zoomScale
+        val targetWorldX = ((canvasSize.width * 0.25f) - panOffset.x) / pxPerDp
+        val targetWorldY = ((canvasSize.height * 0.22f) - panOffset.y) / pxPerDp
+        viewModel.insertPrebuildAssembly(
+          prebuild = prebuild,
+          targetWorldX = targetWorldX.coerceAtLeast(40f),
+          targetWorldY = targetWorldY.coerceAtLeast(40f),
+        )
+      },
+      onImportFromFile = {
+        importFileLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+      },
+      onImportFromJsonText = { rawJson ->
+        viewModel.importHarnessJson(rawJson, loadImmediately = true)
+      },
+      onExportHarness = { targetDoc ->
+        pendingExportDoc = targetDoc
+        val safeName = targetDoc.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifEmpty { "motowire" }
+        exportFileLauncher.launch("${safeName}.json")
+      },
       onDeleteSaved = viewModel::deleteSavedHarness,
+    )
+  }
+
+  if (showAnalysis) {
+    WiringAnalysisSheet(
+      snapshot = snapshot,
+      onDismiss = { showAnalysis = false },
+      onChangeWireGauge = viewModel::setWireGauge,
+      onInspectWire = { wireId ->
+        viewModel.selectWire(wireId)
+        showAnalysis = false
+      },
+    )
+  }
+
+  if (showNameGroupDialog) {
+    var grpName by remember { mutableStateOf("Group #${namedGroups.size + 1}") }
+    AlertDialog(
+      onDismissRequest = { showNameGroupDialog = false },
+      containerColor = BlueprintSurfaceElevated,
+      title = { Text("Name Component Group", color = TextPrimary) },
+      text = {
+        OutlinedTextField(
+          value = grpName,
+          onValueChange = { grpName = it },
+          label = { Text("Group Name (e.g. Cockpit, Ignition)") },
+          singleLine = true,
+          modifier = Modifier.fillMaxWidth().testTag("group_name_input"),
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            viewModel.groupSelectedComponents(grpName)
+            showNameGroupDialog = false
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = GroundEmerald),
+          modifier = Modifier.testTag("confirm_group_button"),
+        ) {
+          Text("Create Group", color = BlueprintVoid)
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { showNameGroupDialog = false }) {
+          Text("Cancel", color = TextSecondary)
+        }
+      },
     )
   }
 }
@@ -452,9 +608,21 @@ private fun WorkbenchTopBar(
   bikeStyle: String,
   editorMode: EditorMode,
   wireColorChoice: WireColor?,
+  wireGaugeChoice: WireGauge?,
+  groupSelectionCount: Int,
+  namedGroups: List<Pair<String, String>>,
   canUndo: Boolean,
   onModeChange: (EditorMode) -> Unit,
   onSelectWireColor: (WireColor?) -> Unit,
+  onSelectWireGauge: (WireGauge?) -> Unit,
+  onCreateGroupClick: () -> Unit,
+  onUngroupClick: () -> Unit,
+  onAlignRowClick: () -> Unit,
+  onAlignColClick: () -> Unit,
+  onDuplicateGroupClick: () -> Unit,
+  onDeleteGroupClick: () -> Unit,
+  onClearGroupSelection: () -> Unit,
+  onSelectExistingGroup: (String) -> Unit,
   onUndo: () -> Unit,
   onNewBlank: () -> Unit,
   onResetView: () -> Unit,
@@ -549,7 +717,7 @@ private fun WorkbenchTopBar(
       // Mode Switcher Pills
       Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
       ) {
         ModePill(
           icon = Icons.Rounded.Cable,
@@ -560,10 +728,17 @@ private fun WorkbenchTopBar(
         )
         ModePill(
           icon = Icons.Rounded.OpenWith,
-          label = "Move Parts",
+          label = "Move",
           selected = editorMode == EditorMode.MOVE,
           onClick = { onModeChange(EditorMode.MOVE) },
           modifier = Modifier.weight(1f).testTag("mode_move"),
+        )
+        ModePill(
+          icon = Icons.Rounded.GroupWork,
+          label = if (groupSelectionCount > 0) "Group ($groupSelectionCount)" else "Group",
+          selected = editorMode == EditorMode.GROUP,
+          onClick = { onModeChange(EditorMode.GROUP) },
+          modifier = Modifier.weight(1f).testTag("mode_group"),
         )
         ModePill(
           icon = Icons.Rounded.TouchApp,
@@ -574,66 +749,205 @@ private fun WorkbenchTopBar(
         )
       }
 
-      // Wire Color Picker Bar when in Wire Mode
-      AnimatedVisibility(visible = editorMode == EditorMode.WIRE) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState()),
-          horizontalArrangement = Arrangement.spacedBy(6.dp),
-          verticalAlignment = Alignment.CenterVertically,
-        ) {
-          val isAuto = wireColorChoice == null
-          Box(
+      // Group Mode Action Bar
+      AnimatedVisibility(visible = editorMode == EditorMode.GROUP || groupSelectionCount > 0) {
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+          Row(
             modifier = Modifier
-              .clip(RoundedCornerShape(8.dp))
-              .background(if (isAuto) SparkAmber.copy(alpha = 0.22f) else BlueprintSurfaceElevated)
-              .border(1.dp, if (isAuto) SparkAmber else BlueprintBorder, RoundedCornerShape(8.dp))
-              .clickable { onSelectWireColor(null) }
-              .padding(horizontal = 8.dp, vertical = 4.dp)
-              .testTag("wire_color_auto"),
+              .fillMaxWidth()
+              .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
           ) {
-            Text(
-              text = "AUTO",
-              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
-              color = if (isAuto) SparkAmberGlow else TextSecondary,
+            GroupActionChip(
+              label = if (groupSelectionCount >= 2) "Group ($groupSelectionCount)" else "Group (2+)",
+              accent = GroundEmerald,
+              enabled = groupSelectionCount >= 2,
+              onClick = onCreateGroupClick,
+              modifier = Modifier.testTag("group_create_chip"),
             )
+            GroupActionChip(
+              label = "Ungroup",
+              accent = VoltCyan,
+              enabled = groupSelectionCount > 0,
+              onClick = onUngroupClick,
+              modifier = Modifier.testTag("group_ungroup_chip"),
+            )
+            GroupActionChip(
+              label = "Align Row",
+              accent = VoltCyan,
+              enabled = groupSelectionCount >= 2,
+              onClick = onAlignRowClick,
+              modifier = Modifier.testTag("group_align_row_chip"),
+            )
+            GroupActionChip(
+              label = "Align Col",
+              accent = VoltCyan,
+              enabled = groupSelectionCount >= 2,
+              onClick = onAlignColClick,
+              modifier = Modifier.testTag("group_align_col_chip"),
+            )
+            GroupActionChip(
+              label = "Clone",
+              accent = SparkAmber,
+              enabled = groupSelectionCount > 0,
+              onClick = onDuplicateGroupClick,
+              modifier = Modifier.testTag("group_duplicate_chip"),
+            )
+            GroupActionChip(
+              label = "Delete",
+              accent = FaultCrimson,
+              enabled = groupSelectionCount > 0,
+              onClick = onDeleteGroupClick,
+              modifier = Modifier.testTag("group_delete_chip"),
+            )
+            if (groupSelectionCount > 0) {
+              GroupActionChip(
+                label = "Clear",
+                accent = TextSecondary,
+                enabled = true,
+                onClick = onClearGroupSelection,
+                modifier = Modifier.testTag("group_clear_chip"),
+              )
+            }
           }
-          WireColor.entries.forEach { wc ->
-            val selected = wireColorChoice == wc
+          if (namedGroups.isNotEmpty()) {
             Row(
               modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (selected) Color(wc.hex).copy(alpha = 0.24f) else BlueprintSurfaceElevated)
-                .border(1.dp, if (selected) Color.White else BlueprintBorder, RoundedCornerShape(8.dp))
-                .clickable { onSelectWireColor(wc) }
-                .padding(horizontal = 7.dp, vertical = 4.dp)
-                .testTag("wire_color_${wc.name}"),
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
               verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
+              Text(
+                text = "GROUPS:",
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                color = TextSecondary,
+              )
+              namedGroups.forEach { (gid, gname) ->
+                GroupActionChip(
+                  label = gname,
+                  accent = VoltCyan,
+                  enabled = true,
+                  onClick = { onSelectExistingGroup(gid) },
+                  modifier = Modifier.testTag("select_group_$gid"),
+                )
+              }
+            }
+          }
+        }
+      }
+
+      // Wire Color & Gauge Picker Bars when in Wire Mode
+      AnimatedVisibility(visible = editorMode == EditorMode.WIRE) {
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            val isAuto = wireColorChoice == null
+            Box(
+              modifier = Modifier
+                .clip(RoundedCornerShape(8.dp))
+                .background(if (isAuto) SparkAmber.copy(alpha = 0.22f) else BlueprintSurfaceElevated)
+                .border(1.dp, if (isAuto) SparkAmber else BlueprintBorder, RoundedCornerShape(8.dp))
+                .clickable { onSelectWireColor(null) }
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .testTag("wire_color_auto"),
+            ) {
+              Text(
+                text = "AUTO",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
+                color = if (isAuto) SparkAmberGlow else TextSecondary,
+              )
+            }
+            WireColor.entries.forEach { wc ->
+              val selected = wireColorChoice == wc
+              Row(
+                modifier = Modifier
+                  .clip(RoundedCornerShape(8.dp))
+                  .background(if (selected) Color(wc.hex).copy(alpha = 0.24f) else BlueprintSurfaceElevated)
+                  .border(1.dp, if (selected) Color.White else BlueprintBorder, RoundedCornerShape(8.dp))
+                  .clickable { onSelectWireColor(wc) }
+                  .padding(horizontal = 7.dp, vertical = 4.dp)
+                  .testTag("wire_color_${wc.name}"),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Box(
+                  modifier = Modifier
+                    .size(12.dp)
+                    .clip(CircleShape)
+                    .background(Color(wc.hex))
+                    .border(1.dp, Color.White.copy(alpha = 0.5f), CircleShape)
+                ) {
+                  wc.stripeHex?.let { stripe ->
+                    Box(
+                      modifier = Modifier
+                        .align(Alignment.Center)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color(stripe))
+                    )
+                  }
+                }
+                Text(
+                  text = wc.shortCode,
+                  style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                  color = if (selected) TextPrimary else TextSecondary,
+                )
+              }
+            }
+          }
+
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "SIZE:",
+              style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+              color = TextSecondary,
+            )
+            val isGaugeAuto = wireGaugeChoice == null
+            Box(
+              modifier = Modifier
+                .clip(RoundedCornerShape(7.dp))
+                .background(if (isGaugeAuto) VoltCyan.copy(alpha = 0.22f) else BlueprintSurfaceElevated)
+                .border(1.dp, if (isGaugeAuto) VoltCyan else BlueprintBorder, RoundedCornerShape(7.dp))
+                .clickable { onSelectWireGauge(null) }
+                .padding(horizontal = 7.dp, vertical = 3.dp)
+                .testTag("wire_gauge_auto"),
+            ) {
+              Text(
+                text = "AUTO",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 9.sp),
+                color = if (isGaugeAuto) VoltCyan else TextSecondary,
+              )
+            }
+            WireGauge.entries.forEach { g ->
+              val sel = wireGaugeChoice == g
               Box(
                 modifier = Modifier
-                  .size(12.dp)
-                  .clip(CircleShape)
-                  .background(Color(wc.hex))
-                  .border(1.dp, Color.White.copy(alpha = 0.5f), CircleShape)
+                  .clip(RoundedCornerShape(7.dp))
+                  .background(if (sel) VoltCyan.copy(alpha = 0.22f) else BlueprintSurfaceElevated)
+                  .border(1.dp, if (sel) VoltCyan else BlueprintBorder, RoundedCornerShape(7.dp))
+                  .clickable { onSelectWireGauge(g) }
+                  .padding(horizontal = 7.dp, vertical = 3.dp)
+                  .testTag("wire_gauge_${g.name}"),
               ) {
-                wc.stripeHex?.let { stripe ->
-                  Box(
-                    modifier = Modifier
-                      .align(Alignment.Center)
-                      .fillMaxWidth()
-                      .height(3.dp)
-                      .background(Color(stripe))
-                  )
-                }
+                Text(
+                  text = "${g.shortLabel} (${g.maxAmps.toInt()}A)",
+                  style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                  color = if (sel) TextPrimary else TextSecondary,
+                )
               }
-              Text(
-                text = wc.shortCode,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                color = if (selected) TextPrimary else TextSecondary,
-              )
             }
           }
         }
@@ -656,7 +970,7 @@ private fun ModePill(
       .background(if (selected) SparkAmber.copy(alpha = 0.18f) else BlueprintSurfaceElevated)
       .border(1.dp, if (selected) SparkAmber else BlueprintBorder, RoundedCornerShape(10.dp))
       .clickable { onClick() }
-      .padding(vertical = 8.dp, horizontal = 10.dp),
+      .padding(vertical = 8.dp, horizontal = 6.dp),
     horizontalArrangement = Arrangement.Center,
     verticalAlignment = Alignment.CenterVertically,
   ) {
@@ -664,13 +978,41 @@ private fun ModePill(
       imageVector = icon,
       contentDescription = label,
       tint = if (selected) SparkAmber else TextSecondary,
-      modifier = Modifier.size(16.dp),
+      modifier = Modifier.size(15.dp),
     )
-    Spacer(Modifier.width(6.dp))
+    Spacer(Modifier.width(4.dp))
     Text(
       text = label,
-      style = MaterialTheme.typography.labelLarge,
+      style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
       color = if (selected) SparkAmber else TextSecondary,
+      maxLines = 1,
+      overflow = TextOverflow.Ellipsis,
+    )
+  }
+}
+
+@Composable
+private fun GroupActionChip(
+  label: String,
+  accent: Color,
+  enabled: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  Box(
+    modifier = modifier
+      .clip(RoundedCornerShape(7.dp))
+      .background(if (enabled) accent.copy(alpha = 0.18f) else BlueprintSurfaceElevated)
+      .border(1.dp, if (enabled) accent else BlueprintBorder.copy(alpha = 0.5f), RoundedCornerShape(7.dp))
+      .then(if (enabled) Modifier.clickable { onClick() } else Modifier)
+      .padding(horizontal = 8.dp, vertical = 4.dp),
+    contentAlignment = Alignment.Center,
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.Bold),
+      color = if (enabled) accent else TextSecondary.copy(alpha = 0.45f),
+      maxLines = 1,
     )
   }
 }

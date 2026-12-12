@@ -23,6 +23,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Analytics
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DirectionsCar
@@ -70,8 +71,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextAlign
 import com.example.model.BeamSwitchState
 import com.example.model.CdiMode
 import com.example.model.ComponentType
@@ -81,15 +92,17 @@ import com.example.model.GearboxMaxMode
 import com.example.model.HarnessDocument
 import com.example.model.IgnitionKeyState
 import com.example.model.LightTechnology
-import com.example.model.LightWattageCatalog
+import com.example.model.LightWattageSlot
 import com.example.model.MultimeterMode
 import com.example.model.RegulatorType
 import com.example.model.SignalSwitchState
 import com.example.model.StatorType
 import com.example.model.WireColor
+import com.example.model.WireGauge
 import com.example.sim.DiagnosticSeverity
 import com.example.sim.SignalKind
 import com.example.sim.SimulationSnapshot
+import com.example.sim.WireHealthStatus
 import com.example.ui.theme.BlueprintBorder
 import com.example.ui.theme.BlueprintSurface
 import com.example.ui.theme.BlueprintSurfaceElevated
@@ -130,7 +143,7 @@ fun OscilloscopeAndControlsDock(
   onSetStatorType: (String, StatorType) -> Unit,
   onSetRegulatorType: (String, RegulatorType) -> Unit,
   onSetLightTech: (String, LightTechnology) -> Unit,
-  onSetLightWattage: (String, Int) -> Unit,
+  onSetLightChannelWattage: (String, LightWattageSlot, Int) -> Unit,
   onSetFlasherType: (String, FlasherType) -> Unit,
   onSetTimerDelay: (String, Float) -> Unit,
   onSetGearboxMaxMode: (String, GearboxMaxMode) -> Unit,
@@ -140,12 +153,13 @@ fun OscilloscopeAndControlsDock(
   onRenameComponent: (String, String) -> Unit,
   onThrottleChange: (Float) -> Unit,
   onSetWireColor: (WireColor) -> Unit,
+  onSetWireGauge: (WireGauge) -> Unit,
+  onOpenAnalysis: () -> Unit,
   onDeleteSelected: () -> Unit,
 ) {
   var controlsExpanded by remember { mutableStateOf(true) }
   var showDiagnostics by remember { mutableStateOf(false) }
   var showRenameDialog by remember { mutableStateOf(false) }
-  var showWattageDialog by remember { mutableStateOf(false) }
 
   val selectedComp = document.components.firstOrNull { it.id == selectedComponentId }
   val selectedWire = document.wires.firstOrNull { it.id == selectedWireId }
@@ -313,6 +327,69 @@ fun OscilloscopeAndControlsDock(
             }
           }
 
+          // Wire Gauge & Live Thermal / Issue Analysis for Selected Wire
+          if (selectedWire != null) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(5.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              Text("SIZE:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+              WireGauge.entries.forEach { g ->
+                SelectorOptionPill(
+                  label = "${g.shortLabel} (${g.maxAmps.toInt()}A)",
+                  selected = selectedWire.gauge == g,
+                  accent = VoltCyan,
+                  onClick = { onSetWireGauge(g) },
+                )
+              }
+            }
+            val wState = snapshot.wireStates[selectedWire.id]
+            if (wState != null) {
+              val hColor = healthStatusColor(wState.healthStatus)
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clip(RoundedCornerShape(8.dp))
+                  .background(hColor.copy(alpha = 0.14f))
+                  .border(1.dp, hColor.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                  .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+              ) {
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "${wState.healthStatus.label}: ${wState.analysisTitle}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                    color = hColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  Text(
+                    text = "${wState.estimatedTempC.toInt().coerceAtMost(999)}°C • Drop -${"%.2f".format(wState.voltageDropV)}V • ${wState.analysisDetail}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                }
+                wState.recommendedGauge?.let { rec ->
+                  if (rec != selectedWire.gauge) {
+                    Spacer(Modifier.width(6.dp))
+                    SelectorOptionPill(
+                      label = "Fix -> ${rec.shortLabel}",
+                      selected = true,
+                      accent = SparkAmber,
+                      onClick = { onSetWireGauge(rec) },
+                    )
+                  }
+                }
+              }
+            }
+          }
+
           // Contextual Configuration Rows (Fuse rating, CDI type, Regulator type, Light LED/Bulb, Flasher type)
           when (selectedComp?.type) {
             ComponentType.MAIN_FUSE -> {
@@ -414,10 +491,12 @@ fun OscilloscopeAndControlsDock(
             ComponentType.AUX_LIGHT,
             ComponentType.TAILLIGHT,
             ComponentType.TURN_SIGNAL_L,
-            ComponentType.TURN_SIGNAL_R -> {
-              val currentW = selectedComp.effectiveWattage()
-              val presets = LightWattageCatalog.presetWattages(selectedComp.type)
-              val isCustom = currentW !in presets
+            ComponentType.TURN_SIGNAL_R,
+            ComponentType.SIGNAL_INDICATOR_L,
+            ComponentType.SIGNAL_INDICATOR_R,
+            ComponentType.SIGNAL_INDICATOR,
+            ComponentType.DASHBOARD_LIGHT,
+            ComponentType.HIGH_BEAM_INDICATOR -> {
               Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Row(
                   modifier = Modifier
@@ -440,23 +519,71 @@ fun OscilloscopeAndControlsDock(
                   modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  horizontalArrangement = Arrangement.spacedBy(8.dp),
                   verticalAlignment = Alignment.CenterVertically,
                 ) {
-                  Text("WATTAGE:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                  presets.forEach { w ->
-                    SelectorOptionPill(
-                      label = "${w}W",
-                      selected = currentW == w,
-                      accent = SparkAmber,
-                      onClick = { onSetLightWattage(selectedComp.id, w) },
-                    )
+                  when (selectedComp.type) {
+                    ComponentType.HEADLIGHT, ComponentType.AUX_LIGHT -> {
+                      ManualWattageInputBox(
+                        compKey = "${selectedComp.id}:${selectedComp.lightTech}:lo",
+                        label = "LO:",
+                        currentWatts = selectedComp.effectiveLowWattage(),
+                        accent = SparkAmber,
+                        tag = "manual_watt_lo_${selectedComp.id}",
+                        onApplyWatts = { w ->
+                          onSetLightChannelWattage(selectedComp.id, LightWattageSlot.LOW_BEAM, w)
+                        },
+                      )
+                      ManualWattageInputBox(
+                        compKey = "${selectedComp.id}:${selectedComp.lightTech}:hi",
+                        label = "HI:",
+                        currentWatts = selectedComp.effectiveHighWattage(),
+                        accent = VoltCyan,
+                        tag = "manual_watt_hi_${selectedComp.id}",
+                        onApplyWatts = { w ->
+                          onSetLightChannelWattage(selectedComp.id, LightWattageSlot.HIGH_BEAM, w)
+                        },
+                      )
+                    }
+                    ComponentType.TAILLIGHT -> {
+                      ManualWattageInputBox(
+                        compKey = "${selectedComp.id}:${selectedComp.lightTech}:tail",
+                        label = "TAIL:",
+                        currentWatts = selectedComp.effectiveTailWattage(),
+                        accent = SparkAmber,
+                        tag = "manual_watt_tail_${selectedComp.id}",
+                        onApplyWatts = { w ->
+                          onSetLightChannelWattage(selectedComp.id, LightWattageSlot.TAIL, w)
+                        },
+                      )
+                      ManualWattageInputBox(
+                        compKey = "${selectedComp.id}:${selectedComp.lightTech}:brake",
+                        label = "BRAKE:",
+                        currentWatts = selectedComp.effectiveBrakeWattage(),
+                        accent = BrakeRed,
+                        tag = "manual_watt_brake_${selectedComp.id}",
+                        onApplyWatts = { w ->
+                          onSetLightChannelWattage(selectedComp.id, LightWattageSlot.BRAKE, w)
+                        },
+                      )
+                    }
+                    else -> {
+                      ManualWattageInputBox(
+                        compKey = "${selectedComp.id}:${selectedComp.lightTech}:single",
+                        label = "WATTS:",
+                        currentWatts = selectedComp.effectiveWattage(),
+                        accent = SparkAmber,
+                        tag = "manual_watt_single_${selectedComp.id}",
+                        onApplyWatts = { w ->
+                          onSetLightChannelWattage(selectedComp.id, LightWattageSlot.SINGLE, w)
+                        },
+                      )
+                    }
                   }
-                  SelectorOptionPill(
-                    label = if (isCustom) "${currentW}W (Custom)" else "Custom W...",
-                    selected = isCustom,
-                    accent = VoltCyan,
-                    onClick = { showWattageDialog = true },
+                  Text(
+                    text = "Manual 1–200W",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                    color = TextSecondary,
                   )
                 }
               }
@@ -596,6 +723,7 @@ fun OscilloscopeAndControlsDock(
             .padding(horizontal = 8.dp, vertical = 4.dp)
         ) {
           Canvas(modifier = Modifier.matchParentSize()) {
+            if (size.width <= 1f || size.height <= 1f) return@Canvas
             val cy = size.height / 2f
             drawLine(BlueprintBorder.copy(alpha = 0.5f), Offset(0f, cy), Offset(size.width, cy), strokeWidth = 1f)
             val samplesCount = 48
@@ -644,6 +772,57 @@ fun OscilloscopeAndControlsDock(
             style = MaterialTheme.typography.labelSmall,
             color = SparkAmberGlow,
           )
+        }
+
+        val wireIssueCount = remember(snapshot.wireAnalyses) {
+          snapshot.wireAnalyses.count {
+            it.runtime.healthStatus in setOf(
+              WireHealthStatus.SHORT_CIRCUIT,
+              WireHealthStatus.OVERLOAD_CRITICAL,
+              WireHealthStatus.RUNNING_HOT,
+              WireHealthStatus.WIRING_ISSUE,
+            )
+          }
+        }
+        val hasCriticalWire = remember(snapshot.wireAnalyses) {
+          snapshot.wireAnalyses.any {
+            it.runtime.healthStatus == WireHealthStatus.SHORT_CIRCUIT ||
+              it.runtime.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL
+          }
+        }
+        val analysisAccent = when {
+          hasCriticalWire -> FaultCrimson
+          wireIssueCount > 0 -> SparkAmber
+          else -> VoltCyan
+        }
+
+        Box(
+          modifier = Modifier
+            .height(36.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(analysisAccent.copy(alpha = if (wireIssueCount > 0) 0.22f else 0.14f))
+            .border(1.dp, analysisAccent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+            .clickable { onOpenAnalysis() }
+            .padding(horizontal = 8.dp)
+            .testTag("wiring_analysis_button"),
+          contentAlignment = Alignment.Center,
+        ) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Analytics,
+              contentDescription = "Open Wiring Analysis",
+              tint = analysisAccent,
+              modifier = Modifier.size(16.dp),
+            )
+            Text(
+              text = if (wireIssueCount > 0) "$wireIssueCount" else "AUDIT",
+              style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.ExtraBold),
+              color = analysisAccent,
+            )
+          }
         }
 
         if (snapshot.diagnostics.isNotEmpty()) {
@@ -982,55 +1161,95 @@ fun OscilloscopeAndControlsDock(
       },
     )
   }
+}
 
-  if (showWattageDialog && selectedComp != null) {
-    var wattageText by remember(selectedComp.id) {
-      mutableStateOf(selectedComp.effectiveWattage().toString())
+@Composable
+private fun ManualWattageInputBox(
+  compKey: String,
+  label: String,
+  currentWatts: Int,
+  accent: Color,
+  tag: String,
+  onApplyWatts: (Int) -> Unit,
+) {
+  var text by remember(compKey) { mutableStateOf(currentWatts.toString()) }
+  var focused by remember(compKey) { mutableStateOf(false) }
+  val focusManager = LocalFocusManager.current
+
+  LaunchedEffect(currentWatts, focused) {
+    if (!focused && text.toIntOrNull() != currentWatts) {
+      text = currentWatts.toString()
     }
-    AlertDialog(
-      onDismissRequest = { showWattageDialog = false },
-      containerColor = BlueprintSurfaceElevated,
-      title = { Text("Custom Light Wattage", color = TextPrimary) },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text(
-            text = "Enter wattage from 1W to 200W for ${selectedComp.label}",
-            style = MaterialTheme.typography.bodySmall,
-            color = TextSecondary,
-          )
-          OutlinedTextField(
-            value = wattageText,
-            onValueChange = { input ->
-              wattageText = input.filter { it.isDigit() }.take(3)
-            },
-            label = { Text("Watts (W)") },
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            singleLine = true,
-            modifier = Modifier.fillMaxWidth(),
-          )
-        }
-      },
-      confirmButton = {
-        val parsed = wattageText.toIntOrNull()
-        Button(
-          enabled = parsed != null && parsed in 1..200,
-          onClick = {
-            if (parsed != null) {
-              onSetLightWattage(selectedComp.id, parsed)
-            }
-            showWattageDialog = false
-          },
-          colors = ButtonDefaults.buttonColors(containerColor = SparkAmber),
-        ) {
-          Text("Apply")
-        }
-      },
-      dismissButton = {
-        TextButton(onClick = { showWattageDialog = false }) {
-          Text("Cancel", color = TextSecondary)
-        }
-      },
+  }
+
+  Row(
+    verticalAlignment = Alignment.CenterVertically,
+    horizontalArrangement = Arrangement.spacedBy(5.dp),
+  ) {
+    Text(
+      text = label,
+      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+      color = TextSecondary,
     )
+    Row(
+      modifier = Modifier
+        .height(34.dp)
+        .clip(RoundedCornerShape(7.dp))
+        .background(BlueprintVoid)
+        .border(1.2.dp, if (focused) accent else BlueprintBorder, RoundedCornerShape(7.dp))
+        .padding(horizontal = 8.dp),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+      BasicTextField(
+        value = text,
+        onValueChange = { raw ->
+          val filtered = raw.filter { it.isDigit() }.take(3)
+          text = filtered
+          val parsed = filtered.toIntOrNull()
+          if (parsed != null && parsed in 1..200) {
+            onApplyWatts(parsed)
+          }
+        },
+        singleLine = true,
+        textStyle = TextStyle(
+          color = TextPrimary,
+          fontSize = 13.sp,
+          fontWeight = FontWeight.ExtraBold,
+          fontFamily = FontFamily.Monospace,
+          textAlign = TextAlign.End,
+        ),
+        cursorBrush = SolidColor(accent),
+        keyboardOptions = KeyboardOptions(
+          keyboardType = KeyboardType.Number,
+          imeAction = ImeAction.Done,
+        ),
+        keyboardActions = KeyboardActions(
+          onDone = {
+            val clamped = (text.toIntOrNull() ?: currentWatts).coerceIn(1, 200)
+            text = clamped.toString()
+            onApplyWatts(clamped)
+            focusManager.clearFocus()
+          }
+        ),
+        modifier = Modifier
+          .width(38.dp)
+          .onFocusChanged { fs ->
+            focused = fs.isFocused
+            if (!fs.isFocused) {
+              val clamped = (text.toIntOrNull() ?: currentWatts).coerceIn(1, 200)
+              text = clamped.toString()
+              onApplyWatts(clamped)
+            }
+          }
+          .testTag(tag),
+      )
+      Text(
+        text = "W",
+        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+        color = accent,
+      )
+    }
   }
 }
 
@@ -1139,7 +1358,12 @@ private fun sampleScopePoint(
           if (phase < 0.15f) 0.92f else 0f
         } else 0f
       }
-      ComponentType.FLASHER_RELAY, ComponentType.TURN_SIGNAL_L, ComponentType.TURN_SIGNAL_R -> {
+      ComponentType.FLASHER_RELAY,
+      ComponentType.TURN_SIGNAL_L,
+      ComponentType.TURN_SIGNAL_R,
+      ComponentType.SIGNAL_INDICATOR_L,
+      ComponentType.SIGNAL_INDICATOR_R,
+      ComponentType.SIGNAL_INDICATOR -> {
         if (selectedCompState.flasherOn) 0.85f else 0f
       }
       else -> if (selectedCompState.isEnergized) (selectedCompState.voltage / 15f).coerceIn(0.15f, 0.92f) else 0f
