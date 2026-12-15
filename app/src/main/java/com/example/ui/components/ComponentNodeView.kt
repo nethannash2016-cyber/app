@@ -4,6 +4,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +28,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
@@ -81,14 +84,18 @@ fun ComponentNodeCard(
   onPushButtonPress: (Boolean) -> Unit,
   onGearShiftPress: (GearShiftPress) -> Unit = {},
   onMoveDrag: (dxDp: Float, dyDp: Float, end: Boolean) -> Unit,
+  onTransformStart: () -> Unit = {},
+  onResizeScale: (Float) -> Unit = {},
   onPinDragStart: (pinId: String, startWorldX: Float, startWorldY: Float) -> Unit,
   onPinDragDelta: (dxDp: Float, dyDp: Float) -> Unit,
   onPinDragEnd: () -> Unit,
   onPinTap: (pinId: String) -> Unit,
 ) {
   val density = LocalDensity.current
-  val wDp = component.type.widthDp
-  val hDp = component.type.heightDp
+  val scale = component.effectiveScale()
+  val textScale = scale.coerceIn(0.72f, 1.65f)
+  val wDp = component.scaledWidthDp()
+  val hDp = component.scaledHeightDp()
   val pins = ComponentPinCatalog.pinsFor(component)
 
   val borderColor = when {
@@ -104,6 +111,110 @@ fun ComponentNodeCard(
 
   val cardBg = if (isSelected || isGroupSelected) BlueprintSurfaceElevated else BlueprintSurface
 
+  val latestIsGroupSelected by rememberUpdatedState(isGroupSelected)
+  val latestOnSelect by rememberUpdatedState(onSelect)
+  val latestOnToggleGroupMember by rememberUpdatedState(onToggleGroupMember)
+  val latestOnPushButtonPress by rememberUpdatedState(onPushButtonPress)
+  val latestOnMoveDrag by rememberUpdatedState(onMoveDrag)
+  val latestOnTransformStart by rememberUpdatedState(onTransformStart)
+  val latestOnResizeScale by rememberUpdatedState(onResizeScale)
+  val latestWDp by rememberUpdatedState(wDp)
+  val latestHDp by rememberUpdatedState(hDp)
+
+  val outerMoveGroupModifier = when (editorMode) {
+    EditorMode.MOVE -> Modifier.pointerInput(component.id, editorMode) {
+      awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = true)
+        latestOnSelect()
+        var dragStarted = false
+        var totalMovedPx = 0f
+        var prevPos = down.position
+        while (true) {
+          val event = awaitPointerEvent()
+          val activePointers = event.changes.count { it.pressed }
+          if (activePointers > 1) {
+            if (dragStarted) {
+              latestOnMoveDrag(0f, 0f, true)
+            }
+            break
+          }
+          val change = event.changes.firstOrNull { it.id == down.id } ?: break
+          if (!change.pressed) {
+            change.consume()
+            if (dragStarted) {
+              latestOnMoveDrag(0f, 0f, true)
+            }
+            break
+          }
+          val delta = change.position - prevPos
+          prevPos = change.position
+          if (delta != Offset.Zero) {
+            totalMovedPx += delta.getDistance()
+            if (!dragStarted && totalMovedPx >= 2.5f) {
+              dragStarted = true
+              latestOnTransformStart()
+            }
+            if (dragStarted) {
+              change.consume()
+              latestOnMoveDrag(
+                delta.x / density.density,
+                delta.y / density.density,
+                false,
+              )
+            }
+          }
+        }
+      }
+    }
+    EditorMode.GROUP -> Modifier.pointerInput(component.id, editorMode) {
+      awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = true)
+        var dragStarted = false
+        var totalMovedPx = 0f
+        var prevPos = down.position
+        while (true) {
+          val event = awaitPointerEvent()
+          val activePointers = event.changes.count { it.pressed }
+          if (activePointers > 1) {
+            if (dragStarted) {
+              latestOnMoveDrag(0f, 0f, true)
+            }
+            break
+          }
+          val change = event.changes.firstOrNull { it.id == down.id } ?: break
+          if (!change.pressed) {
+            change.consume()
+            if (dragStarted) {
+              latestOnMoveDrag(0f, 0f, true)
+            } else {
+              latestOnToggleGroupMember()
+            }
+            break
+          }
+          val delta = change.position - prevPos
+          prevPos = change.position
+          if (delta != Offset.Zero) {
+            totalMovedPx += delta.getDistance()
+            if (!dragStarted && totalMovedPx >= 3.5f) {
+              dragStarted = true
+              if (!latestIsGroupSelected) latestOnToggleGroupMember()
+              latestOnTransformStart()
+            }
+            if (dragStarted) {
+              change.consume()
+              latestOnMoveDrag(
+                delta.x / density.density,
+                delta.y / density.density,
+                false,
+              )
+            }
+          }
+        }
+      }
+    }
+    else -> Modifier
+  }
+
   Box(
     modifier = Modifier
       .offset {
@@ -113,6 +224,7 @@ fun ComponentNodeCard(
         )
       }
       .size(width = wDp.dp, height = hDp.dp)
+      .then(outerMoveGroupModifier)
       .testTag("component_${component.id}")
   ) {
     // Glowing light / spark aura behind card
@@ -148,51 +260,8 @@ fun ComponentNodeCard(
       )
     }
 
-    val latestIsGroupSelected by rememberUpdatedState(isGroupSelected)
-    val latestOnSelect by rememberUpdatedState(onSelect)
-    val latestOnToggleGroupMember by rememberUpdatedState(onToggleGroupMember)
-    val latestOnPushButtonPress by rememberUpdatedState(onPushButtonPress)
-    val latestOnMoveDrag by rememberUpdatedState(onMoveDrag)
-
     val cardGesturesModifier = when {
-      editorMode == EditorMode.MOVE -> Modifier.pointerInput(component.id, editorMode) {
-        detectDragGestures(
-          onDragStart = { latestOnSelect() },
-          onDrag = { change, dragAmount ->
-            change.consume()
-            latestOnMoveDrag(
-              dragAmount.x / density.density,
-              dragAmount.y / density.density,
-              false,
-            )
-          },
-          onDragEnd = { latestOnMoveDrag(0f, 0f, true) },
-          onDragCancel = { latestOnMoveDrag(0f, 0f, true) },
-        )
-      }
-      editorMode == EditorMode.GROUP -> Modifier
-        .pointerInput(component.id, editorMode) {
-          detectTapGestures(
-            onTap = { latestOnToggleGroupMember() }
-          )
-        }
-        .pointerInput(component.id, editorMode) {
-          detectDragGestures(
-            onDragStart = {
-              if (!latestIsGroupSelected) latestOnToggleGroupMember()
-            },
-            onDrag = { change, dragAmount ->
-              change.consume()
-              latestOnMoveDrag(
-                dragAmount.x / density.density,
-                dragAmount.y / density.density,
-                false,
-              )
-            },
-            onDragEnd = { latestOnMoveDrag(0f, 0f, true) },
-            onDragCancel = { latestOnMoveDrag(0f, 0f, true) },
-          )
-        }
+      editorMode == EditorMode.MOVE || editorMode == EditorMode.GROUP -> Modifier
       component.type == ComponentType.PUSH_BUTTON -> Modifier.pointerInput(component.id, component.buttonLatching, editorMode) {
         detectTapGestures(
           onPress = {
@@ -211,17 +280,21 @@ fun ComponentNodeCard(
       }
     }
 
+    val outerPadDp = (8f * scale.coerceIn(0.75f, 1.2f)).dp
+    val innerPadHDp = (8f * scale.coerceIn(0.75f, 1.3f)).dp
+    val innerPadVDp = (6f * scale.coerceIn(0.75f, 1.3f)).dp
+
     // Card Body
     Column(
       modifier = Modifier
         .fillMaxSize()
-        .padding(8.dp)
+        .padding(outerPadDp)
         .shadow(if (isSelected) 10.dp else 4.dp, RoundedCornerShape(10.dp))
         .clip(RoundedCornerShape(10.dp))
         .background(cardBg)
         .border(if (isSelected) 2.dp else 1.2.dp, borderColor, RoundedCornerShape(10.dp))
         .then(cardGesturesModifier)
-        .padding(horizontal = 8.dp, vertical = 6.dp),
+        .padding(horizontal = innerPadHDp, vertical = innerPadVDp),
       verticalArrangement = Arrangement.SpaceBetween,
     ) {
       Row(
@@ -233,7 +306,7 @@ fun ComponentNodeCard(
           text = component.label,
           style = MaterialTheme.typography.labelSmall.copy(
             fontWeight = FontWeight.Bold,
-            fontSize = 9.sp,
+            fontSize = (9f * textScale).sp,
           ),
           color = if (isSelected) SparkAmber else TextSecondary,
           maxLines = 1,
@@ -268,7 +341,7 @@ fun ComponentNodeCard(
         }
         Box(
           modifier = Modifier
-            .size(7.dp)
+            .size((7f * scale.coerceIn(0.8f, 1.4f)).dp)
             .clip(CircleShape)
             .background(
               when {
@@ -305,7 +378,7 @@ fun ComponentNodeCard(
             Text(
               text = component.cdiMode.shortLabel,
               style = MaterialTheme.typography.labelSmall.copy(
-                fontSize = 8.sp,
+                fontSize = (8f * textScale).sp,
                 fontWeight = FontWeight.ExtraBold,
                 fontFamily = FontFamily.Monospace,
               ),
@@ -329,7 +402,7 @@ fun ComponentNodeCard(
               Text(
                 text = titleText,
                 style = MaterialTheme.typography.labelSmall.copy(
-                  fontSize = 7.5.sp,
+                  fontSize = (7.5f * textScale).sp,
                   fontWeight = FontWeight.Bold,
                   fontFamily = FontFamily.Monospace,
                 ),
@@ -338,7 +411,7 @@ fun ComponentNodeCard(
               Text(
                 text = "${"%.1f".format(component.timerDelaySec)}s",
                 style = MaterialTheme.typography.labelSmall.copy(
-                  fontSize = 8.sp,
+                  fontSize = (8f * textScale).sp,
                   fontWeight = FontWeight.Bold,
                 ),
                 color = TextPrimary,
@@ -351,7 +424,7 @@ fun ComponentNodeCard(
               Text(
                 text = gearChar,
                 style = MaterialTheme.typography.titleLarge.copy(
-                  fontSize = 24.sp,
+                  fontSize = (24f * textScale).sp,
                   fontWeight = FontWeight.ExtraBold,
                   fontFamily = FontFamily.Monospace,
                 ),
@@ -359,7 +432,7 @@ fun ComponentNodeCard(
               )
               Text(
                 text = component.gearboxMaxMode.shortLabel,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 7.sp),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = (7f * textScale).sp),
                 color = TextSecondary,
               )
             }
@@ -371,7 +444,7 @@ fun ComponentNodeCard(
               Text(
                 text = gearText,
                 style = MaterialTheme.typography.headlineSmall.copy(
-                  fontSize = 28.sp,
+                  fontSize = (28f * textScale).sp,
                   fontWeight = FontWeight.ExtraBold,
                   fontFamily = FontFamily.Monospace,
                 ),
@@ -384,7 +457,7 @@ fun ComponentNodeCard(
               )
               Text(
                 text = component.gearboxMaxMode.shortLabel,
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 7.sp),
+                style = MaterialTheme.typography.labelSmall.copy(fontSize = (7f * textScale).sp),
                 color = TextSecondary,
               )
             }
@@ -633,7 +706,7 @@ fun ComponentNodeCard(
       // Live Telemetry / Status footer
       Text(
         text = runtimeState?.statusText ?: component.type.shortTag,
-        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+        style = MaterialTheme.typography.labelSmall.copy(fontSize = (9f * textScale).sp),
         color = when {
           runtimeState?.isFaulted == true -> FaultCrimson
           runtimeState?.sparkActive == true -> VoltCyan
@@ -644,6 +717,8 @@ fun ComponentNodeCard(
         overflow = TextOverflow.Ellipsis,
       )
     }
+
+    val pinsInteractive = editorMode != EditorMode.MOVE && editorMode != EditorMode.GROUP
 
     // Terminal Pins mounted on card edges
     pins.forEach { pin ->
@@ -659,6 +734,8 @@ fun ComponentNodeCard(
         pin = pin,
         localXDp = localX,
         localYDp = localY,
+        scale = scale,
+        interactive = pinsInteractive,
         signalKind = pState?.signalKind ?: SignalKind.NONE,
         isHovered = isHovered,
         isTapSelected = isTapSelected,
@@ -667,6 +744,67 @@ fun ComponentNodeCard(
         onDragEnd = onPinDragEnd,
         onTap = { onPinTap(pin.id) },
       )
+    }
+
+    // Direct on-canvas corner resize grip when selected in Move mode
+    if (isSelected && editorMode == EditorMode.MOVE) {
+      val handleSizeDp = 24f
+      Box(
+        modifier = Modifier
+          .align(Alignment.BottomEnd)
+          .size(handleSizeDp.dp)
+          .clip(RoundedCornerShape(7.dp))
+          .background(BlueprintSurfaceElevated)
+          .border(1.5.dp, SparkAmber, RoundedCornerShape(7.dp))
+          .testTag("resize_handle_${component.id}")
+          .pointerInput(component.id, editorMode) {
+            awaitEachGesture {
+              val down = awaitFirstDown(requireUnconsumed = false)
+              down.consume()
+              latestOnTransformStart()
+              val startW = latestWDp
+              val startH = latestHDp
+              val startPtrX = (startW - handleSizeDp) + down.position.x / density.density
+              val startPtrY = (startH - handleSizeDp) + down.position.y / density.density
+              val grabOffX = startW - startPtrX
+              val grabOffY = startH - startPtrY
+              while (true) {
+                val event = awaitPointerEvent()
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) {
+                  change.consume()
+                  break
+                }
+                change.consume()
+                val curW = latestWDp
+                val curH = latestHDp
+                val curPtrX = (curW - handleSizeDp) + change.position.x / density.density
+                val curPtrY = (curH - handleSizeDp) + change.position.y / density.density
+                val targetW = curPtrX + grabOffX
+                val targetH = curPtrY + grabOffY
+                val newScale = (((targetW / component.type.widthDp) + (targetH / component.type.heightDp)) * 0.5f)
+                  .coerceIn(0.6f, 2.0f)
+                latestOnResizeScale(newScale)
+              }
+            }
+          },
+        contentAlignment = Alignment.Center,
+      ) {
+        Canvas(modifier = Modifier.fillMaxSize().padding(5.dp)) {
+          drawLine(
+            color = SparkAmberGlow,
+            start = Offset(size.width, size.height * 0.30f),
+            end = Offset(size.width * 0.30f, size.height),
+            strokeWidth = 2.2f,
+          )
+          drawLine(
+            color = SparkAmberGlow,
+            start = Offset(size.width, size.height * 0.68f),
+            end = Offset(size.width * 0.68f, size.height),
+            strokeWidth = 2.2f,
+          )
+        }
+      }
     }
   }
 }
@@ -677,6 +815,8 @@ private fun PinTerminalHandle(
   pin: PinDefinition,
   localXDp: Float,
   localYDp: Float,
+  scale: Float,
+  interactive: Boolean,
   signalKind: SignalKind,
   isHovered: Boolean,
   isTapSelected: Boolean,
@@ -686,7 +826,8 @@ private fun PinTerminalHandle(
   onTap: () -> Unit,
 ) {
   val density = LocalDensity.current
-  val hitSize = 26f
+  val pinScale = scale.coerceIn(0.8f, 1.35f)
+  val hitSize = 26f * pinScale
   val latestOnDragStart by rememberUpdatedState(onDragStart)
   val latestOnDragDelta by rememberUpdatedState(onDragDelta)
   val latestOnDragEnd by rememberUpdatedState(onDragEnd)
@@ -702,10 +843,8 @@ private fun PinTerminalHandle(
     else -> Color(pin.recommendedColor.hex)
   }
 
-  Box(
-    modifier = Modifier
-      .offset(x = (localXDp - hitSize / 2f).dp, y = (localYDp - hitSize / 2f).dp)
-      .size(hitSize.dp)
+  val pinInputModifier = if (interactive) {
+    Modifier
       .pointerInput(componentId, pin.id) {
         detectDragGestures(
           onDragStart = { latestOnDragStart() },
@@ -717,13 +856,22 @@ private fun PinTerminalHandle(
           onDragCancel = { latestOnDragEnd() },
         )
       }
-      .clickable { latestOnTap() },
+      .clickable { latestOnTap() }
+  } else {
+    Modifier
+  }
+
+  Box(
+    modifier = Modifier
+      .offset(x = (localXDp - hitSize / 2f).dp, y = (localYDp - hitSize / 2f).dp)
+      .size(hitSize.dp)
+      .then(pinInputModifier),
     contentAlignment = Alignment.Center,
   ) {
     if (isHovered || isTapSelected) {
       Box(
         modifier = Modifier
-          .size(20.dp)
+          .size((20f * pinScale).dp)
           .clip(CircleShape)
           .background(SparkAmber.copy(alpha = 0.28f))
           .border(1.5.dp, SparkAmberGlow, CircleShape)
@@ -731,7 +879,7 @@ private fun PinTerminalHandle(
     }
     Box(
       modifier = Modifier
-        .size(11.dp)
+        .size((11f * pinScale).dp)
         .clip(CircleShape)
         .background(BlueprintSurface)
         .border(2.2.dp, pinColor, CircleShape)
@@ -739,18 +887,18 @@ private fun PinTerminalHandle(
   }
 
   val labelOffsetX = when (pin.side) {
-    PinSide.LEFT -> localXDp + 10f
-    PinSide.RIGHT -> localXDp - 32f
-    PinSide.TOP, PinSide.BOTTOM -> localXDp - 12f
+    PinSide.LEFT -> localXDp + 10f * pinScale
+    PinSide.RIGHT -> localXDp - 32f * pinScale
+    PinSide.TOP, PinSide.BOTTOM -> localXDp - 12f * pinScale
   }
   val labelOffsetY = when (pin.side) {
-    PinSide.TOP -> localYDp + 8f
-    PinSide.BOTTOM -> localYDp - 18f
-    PinSide.LEFT, PinSide.RIGHT -> localYDp - 6f
+    PinSide.TOP -> localYDp + 8f * pinScale
+    PinSide.BOTTOM -> localYDp - 18f * pinScale
+    PinSide.LEFT, PinSide.RIGHT -> localYDp - 6f * pinScale
   }
   Text(
     text = pin.label,
-    style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
+    style = MaterialTheme.typography.labelSmall.copy(fontSize = (8f * pinScale).sp),
     color = TextSecondary.copy(alpha = 0.85f),
     modifier = Modifier.offset(x = labelOffsetX.dp, y = labelOffsetY.dp),
     maxLines = 1,

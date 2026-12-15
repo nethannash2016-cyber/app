@@ -22,6 +22,10 @@ import com.example.model.StatorType
 import com.example.model.WireColor
 import com.example.model.WireConnection
 import com.example.model.WireGauge
+import com.example.model.WirePoint
+import com.example.model.computeHorizontalWireCrossings
+import com.example.model.orthogonalizeAnchors
+import com.example.model.resolveDocumentWirePolylines
 import com.example.sim.MotorcycleCircuitSolver
 import com.example.sim.WireHealthStatus
 import com.example.ui.EditorMode
@@ -1321,5 +1325,225 @@ class CircuitSolverTest {
     assertEquals(4, tail.effectiveTailWattage())
     assertEquals(30, tail.effectiveBrakeWattage())
     assertEquals(9, ind.effectiveWattage())
+  }
+
+  @Test
+  fun `adjustable component icon scale updates dimensions, pin offsets, JSON roundtrip, and undo`() {
+    val repo = createFakeRepo()
+    val vm = MotoWireViewModel(repo)
+    vm.addComponent(ComponentType.BATTERY_12V, 100f, 100f)
+    val battId = vm.activeDocument.value.components.first().id
+
+    val initialBatt = vm.activeDocument.value.components.first { it.id == battId }
+    assertEquals(1.0f, initialBatt.effectiveScale(), 0.001f)
+    assertEquals(ComponentType.BATTERY_12V.widthDp, initialBatt.scaledWidthDp(), 0.01f)
+
+    // Resize to 1.5x with undo recorded
+    vm.setComponentScale(battId, 1.5f, recordUndo = true)
+    val enlarged = vm.activeDocument.value.components.first { it.id == battId }
+    assertEquals(1.5f, enlarged.effectiveScale(), 0.001f)
+    assertEquals(ComponentType.BATTERY_12V.widthDp * 1.5f, enlarged.scaledWidthDp(), 0.01f)
+    assertEquals(ComponentType.BATTERY_12V.heightDp * 1.5f, enlarged.scaledHeightDp(), 0.01f)
+
+    // Pin offsets must track scaled right/bottom edges
+    val (posX, posY) = ComponentPinCatalog.pinOffset(enlarged, "POS")
+    assertEquals(enlarged.x + enlarged.scaledWidthDp(), posX, 0.01f)
+    assertEquals(enlarged.y + enlarged.scaledHeightDp() * 0.32f, posY, 0.01f)
+
+    // Clamping bounds (0.6f..2.0f)
+    vm.setComponentScale(battId, 5.0f, recordUndo = false)
+    assertEquals(2.0f, vm.activeDocument.value.components.first { it.id == battId }.effectiveScale(), 0.001f)
+    vm.setComponentScale(battId, 0.1f, recordUndo = false)
+    assertEquals(0.6f, vm.activeDocument.value.components.first { it.id == battId }.effectiveScale(), 0.001f)
+
+    // JSON roundtrip preserves iconScale
+    val json = repo.exportHarnessToJson(vm.activeDocument.value)
+    val imported = repo.importHarnessFromJson(json).getOrThrow()
+    assertEquals(0.6f, imported.components.first { it.id == battId }.effectiveScale(), 0.001f)
+
+    // Undo restores 1.0f prior to resize
+    vm.undo()
+    assertEquals(1.0f, vm.activeDocument.value.components.first { it.id == battId }.effectiveScale(), 0.001f)
+
+    // Move transform undo restores original position
+    vm.beginTransformUndo()
+    vm.moveComponent(battId, 40f, 60f, snap = true)
+    assertEquals(140f, vm.activeDocument.value.components.first { it.id == battId }.x, 0.01f)
+    assertEquals(160f, vm.activeDocument.value.components.first { it.id == battId }.y, 0.01f)
+    vm.undo()
+    assertEquals(100f, vm.activeDocument.value.components.first { it.id == battId }.x, 0.01f)
+    assertEquals(100f, vm.activeDocument.value.components.first { it.id == battId }.y, 0.01f)
+  }
+
+  @Test
+  fun `custom wire waypoints route freely, edit bends, move with groups, and persist in JSON`() {
+    val repo = createFakeRepo()
+    val vm = MotoWireViewModel(repo)
+    vm.addComponent(ComponentType.BATTERY_12V, 60f, 100f)
+    vm.addComponent(ComponentType.MAIN_FUSE, 320f, 100f)
+    val batt = vm.activeDocument.value.components.first { it.type == ComponentType.BATTERY_12V }
+    val fuse = vm.activeDocument.value.components.first { it.type == ComponentType.MAIN_FUSE }
+
+    val customPts = listOf(WirePoint(220f, 40f), WirePoint(280f, 40f))
+    vm.addWire(batt.id, "POS", fuse.id, "IN", waypoints = customPts)
+    val wire = vm.activeDocument.value.wires.first()
+    assertEquals(customPts, wire.waypoints)
+
+    val poly = wire.polylinePoints(batt, fuse)
+    assertTrue("Expected orthogonal segments with pin stubs, got ${poly.size}", poly.size >= 4)
+    assertTrue(poly.any { kotlin.math.abs(it.x - 220f) < 0.01f && kotlin.math.abs(it.y - 40f) < 0.01f })
+    assertTrue(poly.any { kotlin.math.abs(it.x - 280f) < 0.01f && kotlin.math.abs(it.y - 40f) < 0.01f })
+    for (i in 0 until poly.size - 1) {
+      val dx = kotlin.math.abs(poly[i + 1].x - poly[i].x)
+      val dy = kotlin.math.abs(poly[i + 1].y - poly[i].y)
+      assertTrue("Segment $i must be strictly H or V, got dx=$dx dy=$dy", dx <= 0.05f || dy <= 0.05f)
+    }
+
+    // Add bend creates an orthogonal rectangular jog without diagonal segments
+    val prevCount = wire.waypoints.size
+    vm.addWireBend(wire.id)
+    val afterBend = vm.activeDocument.value.wires.first()
+    assertTrue(afterBend.waypoints.size > prevCount)
+    val bendPoly = afterBend.polylinePoints(batt, fuse)
+    for (i in 0 until bendPoly.size - 1) {
+      val dx = kotlin.math.abs(bendPoly[i + 1].x - bendPoly[i].x)
+      val dy = kotlin.math.abs(bendPoly[i + 1].y - bendPoly[i].y)
+      assertTrue("Bent segment $i must be strictly H or V, got dx=$dx dy=$dy", dx <= 0.05f || dy <= 0.05f)
+    }
+    vm.removeWireBend(wire.id, waypointIndex = 1)
+    assertEquals(afterBend.waypoints.size - 1, vm.activeDocument.value.wires.first().waypoints.size)
+    vm.resetWireToAutoPath(wire.id)
+    assertTrue(vm.activeDocument.value.wires.first().waypoints.isEmpty())
+    vm.undo()
+    assertEquals(afterBend.waypoints.size - 1, vm.activeDocument.value.wires.first().waypoints.size)
+
+    // Restoring original 2 waypoints via undo back to custom wire creation
+    vm.undo()
+    vm.undo()
+    assertEquals(2, vm.activeDocument.value.wires.first().waypoints.size)
+
+    // Moving a group shifts internal custom wire waypoints with the components
+    vm.setEditorMode(EditorMode.GROUP)
+    vm.toggleGroupSelection(batt.id)
+    vm.toggleGroupSelection(fuse.id)
+    vm.moveComponent(batt.id, 40f, 20f, snap = true)
+    val shiftedWire = vm.activeDocument.value.wires.first()
+    assertEquals(260f, shiftedWire.waypoints[0].x, 0.01f)
+    assertEquals(60f, shiftedWire.waypoints[0].y, 0.01f)
+
+    // JSON export/import roundtrip preserves custom waypoints
+    val json = repo.exportHarnessToJson(vm.activeDocument.value)
+    val imported = repo.importHarnessFromJson(json).getOrThrow()
+    assertEquals(shiftedWire.waypoints, imported.wires.first().waypoints)
+  }
+
+  @Test
+  fun `orthogonalizeAnchors converts arbitrary diagonal points into strict H-V segments without spikes`() {
+    val diag = listOf(WirePoint(10f, 20f), WirePoint(110f, 85f), WirePoint(240f, 150f))
+    val ortho = orthogonalizeAnchors(diag, startHorizontal = true)
+    assertTrue(ortho.size >= 4)
+    assertEquals(10f, ortho.first().x, 0.01f)
+    assertEquals(20f, ortho.first().y, 0.01f)
+    assertEquals(240f, ortho.last().x, 0.01f)
+    assertEquals(150f, ortho.last().y, 0.01f)
+    for (i in 0 until ortho.size - 1) {
+      val dx = kotlin.math.abs(ortho[i + 1].x - ortho[i].x)
+      val dy = kotlin.math.abs(ortho[i + 1].y - ortho[i].y)
+      assertTrue("Segment $i must be strictly H or V, got dx=$dx dy=$dy", dx <= 0.05f || dy <= 0.05f)
+    }
+
+    // Single diagonal waypoint produces zero backtracking reversals
+    val singleWp = orthogonalizeAnchors(
+      listOf(WirePoint(0f, 100f), WirePoint(60f, 40f), WirePoint(140f, 100f)),
+      startHorizontal = true,
+    )
+    for (i in 0 until singleWp.size - 1) {
+      val dx = kotlin.math.abs(singleWp[i + 1].x - singleWp[i].x)
+      val dy = kotlin.math.abs(singleWp[i + 1].y - singleWp[i].y)
+      assertTrue(dx <= 0.05f || dy <= 0.05f)
+      assertTrue("Horizontal x should advance monotonically", singleWp[i + 1].x >= singleWp[i].x - 0.01f)
+    }
+  }
+
+  @Test
+  fun `computeHorizontalWireCrossings detects interior crossings and ignores shared endpoints`() {
+    val polylines = listOf(
+      // Wire 0: Horizontal at y=100 from x=20..200
+      listOf(WirePoint(20f, 100f), WirePoint(200f, 100f)),
+      // Wire 1: Vertical crossing Wire 0 at x=120
+      listOf(WirePoint(120f, 40f), WirePoint(120f, 180f)),
+      // Wire 2: Vertical sharing left endpoint x=20 (should NOT count as a crossover)
+      listOf(WirePoint(20f, 40f), WirePoint(20f, 180f)),
+      // Wire 3: Parallel horizontal line (should NOT count as a crossover)
+      listOf(WirePoint(40f, 100f), WirePoint(180f, 100f)),
+    )
+    val wire0Crossings = computeHorizontalWireCrossings(0, polylines)
+    assertEquals(listOf(120f), wire0Crossings[0])
+    val wire1Crossings = computeHorizontalWireCrossings(1, polylines)
+    assertTrue("Vertical segment carries no horizontal bridge", wire1Crossings.isEmpty())
+  }
+
+  @Test
+  fun `resolveDocumentWirePolylines separates parallel wires sharing the same straight line`() {
+    val j1 = PlacedComponent(id = "j1", type = ComponentType.JUNCTION_NODE, x = 100f, y = 100f)
+    val j2 = PlacedComponent(id = "j2", type = ComponentType.JUNCTION_NODE, x = 300f, y = 100f)
+    val j3 = PlacedComponent(id = "j3", type = ComponentType.JUNCTION_NODE, x = 500f, y = 100f)
+    val compMap = listOf(j1, j2, j3).associateBy { it.id }
+
+    // Three horizontal wires all aligned along the exact same y coordinate (j1.C -> j3.A, j1.C -> j2.A, j1.C -> j3.A)
+    val w1 = WireConnection("w1", "j1", "C", "j3", "A")
+    val w2 = WireConnection("w2", "j1", "C", "j2", "A")
+    val w3 = WireConnection("w3", "j1", "C", "j3", "A")
+    val resolved = resolveDocumentWirePolylines(listOf(w1, w2, w3), compMap)
+
+    val pts1 = resolved.getValue("w1")
+    val pts2 = resolved.getValue("w2")
+    val pts3 = resolved.getValue("w3")
+    assertEquals(2, pts1.size)
+    assertTrue("Second horizontal wire on same straight should detour to a parallel lane", pts2.size >= 4)
+    assertTrue("Third horizontal wire on same straight should detour to a distinct lane", pts3.size >= 4)
+
+    // Verify zero long collinear overlap (>= 16dp) across resolved polylines and strict H/V segments
+    val allLists = listOf(pts1, pts2, pts3)
+    for (pts in allLists) {
+      for (i in 0 until pts.size - 1) {
+        val dx = kotlin.math.abs(pts[i + 1].x - pts[i].x)
+        val dy = kotlin.math.abs(pts[i + 1].y - pts[i].y)
+        assertTrue("Segment must remain H or V", dx <= 0.05f || dy <= 0.05f)
+      }
+    }
+    val w2MainY = pts2[pts2.size / 2].y
+    val w3MainY = pts3[pts3.size / 2].y
+    val w1Y = pts1[0].y
+    assertTrue("Wire 2 lane must separate from Wire 1", kotlin.math.abs(w2MainY - w1Y) >= 8f)
+    assertTrue("Wire 3 lane must separate from Wire 1", kotlin.math.abs(w3MainY - w1Y) >= 8f)
+    assertTrue("Wire 2 and Wire 3 lanes must separate from each other", kotlin.math.abs(w2MainY - w3MainY) >= 8f)
+  }
+
+  @Test
+  fun `resolveDocumentWirePolylines fans out shared midX vertical auto-bus legs cleanly`() {
+    val srcTop = PlacedComponent(id = "s1", type = ComponentType.BATTERY_12V, x = 60f, y = 60f)
+    val srcMid = PlacedComponent(id = "s2", type = ComponentType.BATTERY_12V, x = 60f, y = 200f)
+    val srcBot = PlacedComponent(id = "s3", type = ComponentType.BATTERY_12V, x = 60f, y = 340f)
+    val dstTop = PlacedComponent(id = "d1", type = ComponentType.MAIN_FUSE, x = 360f, y = 120f)
+    val dstMid = PlacedComponent(id = "d2", type = ComponentType.MAIN_FUSE, x = 360f, y = 260f)
+    val dstBot = PlacedComponent(id = "d3", type = ComponentType.MAIN_FUSE, x = 360f, y = 400f)
+    val compMap = listOf(srcTop, srcMid, srcBot, dstTop, dstMid, dstBot).associateBy { it.id }
+
+    // Crossed pairs with overlapping vertical runs around identical midX
+    val w1 = WireConnection("w1", "s1", "POS", "d3", "IN")
+    val w2 = WireConnection("w2", "s2", "POS", "d2", "IN")
+    val w3 = WireConnection("w3", "s3", "POS", "d1", "IN")
+    val resolved = resolveDocumentWirePolylines(listOf(w1, w2, w3), compMap)
+
+    val midXs = listOf("w1", "w2", "w3").map { id ->
+      val pts = resolved.getValue(id)
+      // Find the interior vertical segment
+      val vIdx = (1 until pts.size - 2).first { i -> kotlin.math.abs(pts[i].x - pts[i + 1].x) <= 0.5f }
+      pts[vIdx].x
+    }
+    assertTrue("midX 0 vs 1 must be separated", kotlin.math.abs(midXs[0] - midXs[1]) >= 8f)
+    assertTrue("midX 0 vs 2 must be separated", kotlin.math.abs(midXs[0] - midXs[2]) >= 8f)
+    assertTrue("midX 1 vs 2 must be separated", kotlin.math.abs(midXs[1] - midXs[2]) >= 8f)
   }
 }

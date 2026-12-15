@@ -208,6 +208,7 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
   var showLibrary by remember { mutableStateOf(false) }
   var showAnalysis by remember { mutableStateOf(false) }
   var showNameGroupDialog by remember { mutableStateOf(false) }
+  var selectedWaypointIndex by remember(selectedWireId) { mutableStateOf<Int?>(null) }
 
   val namedGroups = remember(doc.components) {
     doc.components.mapNotNull { c ->
@@ -295,9 +296,23 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         onTriggerGearSwitch = viewModel::triggerGearUpDownSwitch,
         onSetMultimeterMode = viewModel::setMultimeterMode,
         onRenameComponent = viewModel::renameComponent,
+        onSetComponentScale = viewModel::setComponentScale,
         onThrottleChange = viewModel::setThrottleRpm,
         onSetWireColor = { wc -> viewModel.setWireColorChoice(wc) },
         onSetWireGauge = { g -> viewModel.setWireGaugeChoice(g) },
+        selectedWaypointIndex = selectedWaypointIndex,
+        onAddWireBend = { wId ->
+          viewModel.addWireBend(wId)
+          selectedWaypointIndex = null
+        },
+        onRemoveWireBend = { wId, wpIdx ->
+          viewModel.removeWireBend(wId, wpIdx)
+          selectedWaypointIndex = null
+        },
+        onResetWireToAutoPath = { wId ->
+          viewModel.resetWireToAutoPath(wId)
+          selectedWaypointIndex = null
+        },
         onOpenAnalysis = { showAnalysis = true },
         onDeleteSelected = viewModel::deleteSelected,
       )
@@ -341,6 +356,11 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         onPushButtonPress = viewModel::setPushButtonPressed,
         onTriggerGearSwitch = viewModel::triggerGearUpDownSwitch,
         onMoveComponent = viewModel::moveComponent,
+        onTransformStart = viewModel::beginTransformUndo,
+        onResizeComponent = { id, newScale -> viewModel.setComponentScale(id, newScale, recordUndo = false) },
+        selectedWaypointIndex = selectedWaypointIndex,
+        onSelectWaypoint = { selectedWaypointIndex = it },
+        onCommitWireWaypoints = { wId, pts -> viewModel.setWireWaypoints(wId, pts, recordUndo = true) },
         onAddWire = viewModel::addWire,
       )
 
@@ -365,8 +385,8 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
               .border(1.dp, BlueprintBorder, RoundedCornerShape(8.dp)),
           ) {
             val hint = when (editorMode) {
-              EditorMode.WIRE -> "Drag pin-to-pin (or tap 2 pins) to wire • Pick wire color above"
-              EditorMode.MOVE -> "Drag parts or groups to arrange • Pinch/drag grid to pan & zoom"
+              EditorMode.WIRE -> "Tap Pin 1 -> tap canvas to bend -> tap Pin 2 • Tap wire to drag bends"
+              EditorMode.MOVE -> "Tap & drag any icon to move • Drag corner grip or Size slider to resize"
               EditorMode.GROUP -> "Tap parts to multi-select • Drag to move selection • Group, Align or Clone above"
               EditorMode.TEST -> "Tap/hold buttons & switches on diagram • Tap wires to probe"
             }

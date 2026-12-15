@@ -116,6 +116,7 @@ import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VoltCyan
 import kotlin.math.PI
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 @Composable
@@ -151,9 +152,14 @@ fun OscilloscopeAndControlsDock(
   onTriggerGearSwitch: (String, GearShiftPress) -> Unit,
   onSetMultimeterMode: (String, MultimeterMode) -> Unit,
   onRenameComponent: (String, String) -> Unit,
+  onSetComponentScale: (String, Float, Boolean) -> Unit,
   onThrottleChange: (Float) -> Unit,
   onSetWireColor: (WireColor) -> Unit,
   onSetWireGauge: (WireGauge) -> Unit,
+  selectedWaypointIndex: Int? = null,
+  onAddWireBend: (String) -> Unit = {},
+  onRemoveWireBend: (String, Int?) -> Unit = { _, _ -> },
+  onResetWireToAutoPath: (String) -> Unit = {},
   onOpenAnalysis: () -> Unit,
   onDeleteSelected: () -> Unit,
 ) {
@@ -343,6 +349,44 @@ fun OscilloscopeAndControlsDock(
                   selected = selectedWire.gauge == g,
                   accent = VoltCyan,
                   onClick = { onSetWireGauge(g) },
+                )
+              }
+            }
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+              verticalAlignment = Alignment.CenterVertically,
+            ) {
+              val bends = selectedWire.waypoints.size
+              Text(
+                text = if (bends == 0) "ROUTE: AUTO" else "ROUTE: $bends BENDS",
+                style = MaterialTheme.typography.labelSmall,
+                color = if (bends == 0) TextSecondary else SparkAmberGlow,
+              )
+              SelectorOptionPill(
+                label = "+ Add Bend",
+                selected = false,
+                accent = VoltCyan,
+                onClick = { onAddWireBend(selectedWire.id) },
+              )
+              if (bends > 0) {
+                SelectorOptionPill(
+                  label = if (selectedWaypointIndex != null && selectedWaypointIndex in selectedWire.waypoints.indices) {
+                    "Del Bend #${selectedWaypointIndex + 1}"
+                  } else {
+                    "Del Last Bend"
+                  },
+                  selected = selectedWaypointIndex != null,
+                  accent = SparkAmber,
+                  onClick = { onRemoveWireBend(selectedWire.id, selectedWaypointIndex) },
+                )
+                SelectorOptionPill(
+                  label = "Auto Path",
+                  selected = false,
+                  accent = GroundEmerald,
+                  onClick = { onResetWireToAutoPath(selectedWire.id) },
                 )
               }
             }
@@ -697,6 +741,89 @@ fun OscilloscopeAndControlsDock(
               }
             }
             else -> Unit
+          }
+
+          if (selectedComp != null) {
+            val scale = selectedComp.effectiveScale()
+            var sliderUndoCaptured by remember(selectedComp.id) { mutableStateOf(false) }
+            Row(
+              modifier = Modifier.fillMaxWidth(),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text("SIZE:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+              Box(
+                modifier = Modifier
+                  .size(width = 30.dp, height = 26.dp)
+                  .clip(RoundedCornerShape(7.dp))
+                  .background(BlueprintSurface)
+                  .border(1.dp, BlueprintBorder, RoundedCornerShape(7.dp))
+                  .clickable {
+                    onSetComponentScale(selectedComp.id, (scale - 0.15f).coerceAtLeast(0.6f), true)
+                  }
+                  .testTag("icon_size_minus"),
+                contentAlignment = Alignment.Center,
+              ) {
+                Text(
+                  text = "−",
+                  style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                  color = TextPrimary,
+                )
+              }
+              Slider(
+                value = scale,
+                onValueChange = { nextScale ->
+                  val recordUndo = !sliderUndoCaptured
+                  sliderUndoCaptured = true
+                  onSetComponentScale(selectedComp.id, nextScale, recordUndo)
+                },
+                onValueChangeFinished = { sliderUndoCaptured = false },
+                valueRange = 0.6f..2.0f,
+                colors = SliderDefaults.colors(
+                  thumbColor = SparkAmberGlow,
+                  activeTrackColor = SparkAmber,
+                  inactiveTrackColor = BlueprintBorder,
+                ),
+                modifier = Modifier
+                  .weight(1f)
+                  .height(26.dp)
+                  .testTag("icon_size_slider"),
+              )
+              Box(
+                modifier = Modifier
+                  .size(width = 30.dp, height = 26.dp)
+                  .clip(RoundedCornerShape(7.dp))
+                  .background(BlueprintSurface)
+                  .border(1.dp, BlueprintBorder, RoundedCornerShape(7.dp))
+                  .clickable {
+                    onSetComponentScale(selectedComp.id, (scale + 0.15f).coerceAtMost(2.0f), true)
+                  }
+                  .testTag("icon_size_plus"),
+                contentAlignment = Alignment.Center,
+              ) {
+                Text(
+                  text = "+",
+                  style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.ExtraBold),
+                  color = TextPrimary,
+                )
+              }
+              Box(
+                modifier = Modifier
+                  .clip(RoundedCornerShape(7.dp))
+                  .background(VoltCyan.copy(alpha = 0.16f))
+                  .border(1.dp, VoltCyan.copy(alpha = 0.6f), RoundedCornerShape(7.dp))
+                  .clickable { onSetComponentScale(selectedComp.id, 1.0f, true) }
+                  .padding(horizontal = 8.dp, vertical = 4.dp)
+                  .testTag("icon_size_reset"),
+                contentAlignment = Alignment.Center,
+              ) {
+                Text(
+                  text = "${(scale * 100f).roundToInt()}%",
+                  style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
+                  color = VoltCyan,
+                )
+              }
+            }
           }
         }
       }

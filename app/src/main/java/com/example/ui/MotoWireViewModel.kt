@@ -24,6 +24,9 @@ import com.example.model.StatorType
 import com.example.model.WireColor
 import com.example.model.WireConnection
 import com.example.model.WireGauge
+import com.example.model.WirePoint
+import com.example.model.resolveDocumentWirePolylines
+import com.example.model.simplifyOrthogonalPoints
 import com.example.sim.MotorcycleCircuitSolver
 import com.example.sim.SimulationSnapshot
 import com.example.sim.TimerTrackState
@@ -150,7 +153,13 @@ class MotoWireViewModel(
     val eStart = _eStartHeld.value
     val throttle = _throttleRpm.value
 
-    val inputsChanged = doc !== lastSolvedDoc ||
+    val docChanged = doc !== lastSolvedDoc
+    val electricalDocChanged = docChanged && (lastSolvedDoc == null || !isElectricallyEquivalent(doc, lastSolvedDoc!!))
+    if (docChanged && !electricalDocChanged) {
+      lastSolvedDoc = doc
+    }
+
+    val inputsChanged = electricalDocChanged ||
       selComp != lastSolvedCompId ||
       selWire != lastSolvedWireId ||
       eStart != lastSolvedEStart ||
@@ -439,6 +448,7 @@ class MotoWireViewModel(
         id = "w_${UUID.randomUUID().toString().take(8)}",
         fromComponentId = idMap.getValue(w.fromComponentId),
         toComponentId = idMap.getValue(w.toComponentId),
+        waypoints = w.waypoints.map { wp -> wp.copy(x = wp.x + 60f, y = wp.y + 60f) },
       )
     }
     _activeDocument.update { d ->
@@ -518,6 +528,22 @@ class MotoWireViewModel(
     _selectedWireId.value = null
   }
 
+  fun beginTransformUndo() {
+    pushUndo()
+  }
+
+  fun setComponentScale(componentId: String, scale: Float, recordUndo: Boolean = false) {
+    val clamped = ((scale.coerceIn(0.6f, 2.0f)) * 100f).roundToInt() / 100f
+    if (recordUndo) pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId) c.copy(iconScale = clamped) else c
+        }
+      )
+    }
+  }
+
   fun moveComponent(id: String, deltaX: Float, deltaY: Float, snap: Boolean = false) {
     _activeDocument.update { doc ->
       val idsToMove: Set<String> = when {
@@ -545,9 +571,39 @@ class MotoWireViewModel(
               c.copy(x = nx, y = ny)
             }
           } else c
-        }
+        },
+        wires = doc.wires.map { w ->
+          if (w.waypoints.isNotEmpty() && w.fromComponentId in idsToMove && w.toComponentId in idsToMove) {
+            w.copy(
+              waypoints = w.waypoints.map { wp ->
+                wp.copy(x = wp.x + deltaX, y = wp.y + deltaY)
+              }
+            )
+          } else w
+        },
       )
     }
+  }
+
+  private fun isElectricallyEquivalent(a: HarnessDocument, b: HarnessDocument): Boolean {
+    if (a.wires.size != b.wires.size || a.components.size != b.components.size) return false
+    for (i in a.wires.indices) {
+      val wa = a.wires[i]
+      val wb = b.wires[i]
+      if (wa === wb) continue
+      if (wa.copy(waypoints = emptyList()) != wb.copy(waypoints = emptyList())) return false
+    }
+    for (i in a.components.indices) {
+      val ca = a.components[i]
+      val cb = b.components[i]
+      if (ca === cb) continue
+      if (ca.copy(x = 0f, y = 0f, iconScale = 1f, label = "") !=
+        cb.copy(x = 0f, y = 0f, iconScale = 1f, label = "")
+      ) {
+        return false
+      }
+    }
+    return true
   }
 
   fun addWire(
@@ -555,6 +611,7 @@ class MotoWireViewModel(
     fromPinId: String,
     toCompId: String,
     toPinId: String,
+    waypoints: List<WirePoint> = emptyList(),
   ) {
     if (fromCompId == toCompId && fromPinId == toPinId) return
     val existing = _activeDocument.value.wires.any { w ->
@@ -590,10 +647,86 @@ class MotoWireViewModel(
       toPinId = toPinId,
       wireColor = finalColor,
       gauge = finalGauge,
+      waypoints = waypoints,
     )
     _activeDocument.update { it.copy(wires = it.wires + wire) }
     _selectedWireId.value = wire.id
     _selectedComponentId.value = null
+  }
+
+  fun setWireWaypoints(wireId: String, waypoints: List<WirePoint>, recordUndo: Boolean = true) {
+    val existing = _activeDocument.value.wires.firstOrNull { it.id == wireId } ?: return
+    if (existing.waypoints == waypoints) return
+    if (recordUndo) pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        wires = doc.wires.map { w ->
+          if (w.id == wireId) w.copy(waypoints = waypoints) else w
+        }
+      )
+    }
+  }
+
+  fun addWireBend(wireId: String) {
+    val doc = _activeDocument.value
+    val wire = doc.wires.firstOrNull { it.id == wireId } ?: return
+    val fc = doc.components.firstOrNull { it.id == wire.fromComponentId } ?: return
+    val tc = doc.components.firstOrNull { it.id == wire.toComponentId } ?: return
+    val compMap = doc.components.associateBy { it.id }
+    val pts = resolveDocumentWirePolylines(doc.wires, compMap)[wireId] ?: wire.polylinePoints(fc, tc)
+    if (pts.size < 2) return
+
+    var bestSeg = 0
+    var bestLen = -1f
+    for (i in 0 until pts.size - 1) {
+      val dx = pts[i + 1].x - pts[i].x
+      val dy = pts[i + 1].y - pts[i].y
+      val len = dx * dx + dy * dy
+      if (len > bestLen) {
+        bestLen = len
+        bestSeg = i
+      }
+    }
+    val a = pts[bestSeg]
+    val b = pts[bestSeg + 1]
+    val jogPts = if (kotlin.math.abs(a.y - b.y) <= 0.5f) {
+      val xA = a.x + (b.x - a.x) * 0.35f
+      val xB = a.x + (b.x - a.x) * 0.65f
+      val jogY = a.y - 28f
+      listOf(
+        WirePoint(xA, a.y),
+        WirePoint(xA, jogY),
+        WirePoint(xB, jogY),
+        WirePoint(xB, a.y),
+      )
+    } else {
+      val yA = a.y + (b.y - a.y) * 0.35f
+      val yB = a.y + (b.y - a.y) * 0.65f
+      val jogX = a.x + 28f
+      listOf(
+        WirePoint(a.x, yA),
+        WirePoint(jogX, yA),
+        WirePoint(jogX, yB),
+        WirePoint(a.x, yB),
+      )
+    }
+    val updatedFull = pts.toMutableList().apply { addAll(bestSeg + 1, jogPts) }
+    val nextWaypoints = simplifyOrthogonalPoints(updatedFull).let {
+      if (it.size > 2) it.subList(1, it.size - 1) else emptyList()
+    }
+    setWireWaypoints(wireId, nextWaypoints, recordUndo = true)
+  }
+
+  fun removeWireBend(wireId: String, waypointIndex: Int? = null) {
+    val wire = _activeDocument.value.wires.firstOrNull { it.id == wireId } ?: return
+    if (wire.waypoints.isEmpty()) return
+    val idx = (waypointIndex ?: (wire.waypoints.size - 1)).coerceIn(0, wire.waypoints.size - 1)
+    val next = wire.waypoints.toMutableList().apply { removeAt(idx) }
+    setWireWaypoints(wireId, next, recordUndo = true)
+  }
+
+  fun resetWireToAutoPath(wireId: String) {
+    setWireWaypoints(wireId, emptyList(), recordUndo = true)
   }
 
   private fun recommendedWireGaugeForPins(
@@ -1230,6 +1363,8 @@ class MotoWireViewModel(
         groupName = prebuild.name,
       )
     }
+    val shiftX = baseX - minX
+    val shiftY = baseY - minY
     val newWires = prebuild.wires.mapNotNull { w ->
       val fId = idMap[w.fromComponentId] ?: return@mapNotNull null
       val tId = idMap[w.toComponentId] ?: return@mapNotNull null
@@ -1237,6 +1372,7 @@ class MotoWireViewModel(
         id = "w_${UUID.randomUUID().toString().take(8)}",
         fromComponentId = fId,
         toComponentId = tId,
+        waypoints = w.waypoints.map { wp -> wp.copy(x = wp.x + shiftX, y = wp.y + shiftY) },
       )
     }
     _activeDocument.update { doc ->

@@ -262,7 +262,14 @@ data class PlacedComponent(
   val batteryChargePct: Float = 92f,
   val groupId: String? = null,
   val groupName: String? = null,
+  val iconScale: Float = 1.0f,
 ) {
+  fun effectiveScale(): Float = iconScale.coerceIn(0.6f, 2.0f)
+
+  fun scaledWidthDp(): Float = type.widthDp * effectiveScale()
+
+  fun scaledHeightDp(): Float = type.heightDp * effectiveScale()
+
   fun effectiveWattage(): Int = customWattage ?: LightWattageCatalog.defaultWattage(type, lightTech)
 
   fun effectiveLowWattage(): Int =
@@ -317,6 +324,390 @@ object LightWattageCatalog {
 }
 
 @JsonClass(generateAdapter = true)
+data class WirePoint(
+  val x: Float,
+  val y: Float,
+)
+
+fun simplifyOrthogonalPoints(pts: List<WirePoint>): List<WirePoint> {
+  if (pts.size <= 2) return pts
+  val deduped = mutableListOf(pts.first())
+  for (i in 1 until pts.size - 1) {
+    val prev = deduped.last()
+    val cur = pts[i]
+    if (kotlin.math.abs(cur.x - prev.x) > 0.05f || kotlin.math.abs(cur.y - prev.y) > 0.05f) {
+      deduped.add(cur)
+    }
+  }
+  val lastPt = pts.last()
+  if (deduped.size == 1 ||
+    kotlin.math.abs(lastPt.x - deduped.last().x) > 0.05f ||
+    kotlin.math.abs(lastPt.y - deduped.last().y) > 0.05f
+  ) {
+    deduped.add(lastPt)
+  } else if (deduped.size >= 2) {
+    deduped[deduped.lastIndex] = lastPt
+  }
+  if (deduped.size <= 2) return deduped
+
+  val cleaned = deduped.toMutableList()
+  var changed = true
+  while (changed && cleaned.size >= 3) {
+    changed = false
+    var i = 1
+    while (i < cleaned.size - 1) {
+      val p = cleaned[i - 1]
+      val c = cleaned[i]
+      val n = cleaned[i + 1]
+      val sameX = kotlin.math.abs(p.x - c.x) <= 0.05f && kotlin.math.abs(c.x - n.x) <= 0.05f
+      val sameY = kotlin.math.abs(p.y - c.y) <= 0.05f && kotlin.math.abs(c.y - n.y) <= 0.05f
+      if (sameX || sameY) {
+        cleaned.removeAt(i)
+        changed = true
+      } else {
+        i++
+      }
+    }
+  }
+  return cleaned
+}
+
+fun orthogonalizeAnchors(anchors: List<WirePoint>, startHorizontal: Boolean = true): List<WirePoint> {
+  if (anchors.size < 2) return anchors
+  val out = mutableListOf(anchors.first())
+  var nextH = startHorizontal
+  for (i in 1 until anchors.size) {
+    val a = out.last()
+    val b = anchors[i]
+    val dx = kotlin.math.abs(b.x - a.x)
+    val dy = kotlin.math.abs(b.y - a.y)
+    val isLast = i == anchors.lastIndex
+    when {
+      dx <= 0.5f && dy <= 0.5f -> {
+        if (isLast && out.size >= 2) {
+          out[out.lastIndex] = b
+        }
+      }
+      dx <= 0.5f -> {
+        if (isLast) {
+          if (dx > 0.02f) out.add(WirePoint(a.x, b.y))
+          out.add(b)
+        } else {
+          out.add(WirePoint(a.x, b.y))
+        }
+        nextH = true
+      }
+      dy <= 0.5f -> {
+        if (isLast) {
+          if (dy > 0.02f) out.add(WirePoint(b.x, a.y))
+          out.add(b)
+        } else {
+          out.add(WirePoint(b.x, a.y))
+        }
+        nextH = false
+      }
+      nextH -> {
+        out.add(WirePoint(b.x, a.y))
+        out.add(b)
+        nextH = true
+      }
+      else -> {
+        out.add(WirePoint(a.x, b.y))
+        out.add(b)
+        nextH = false
+      }
+    }
+  }
+  return simplifyOrthogonalPoints(out)
+}
+
+fun computeHorizontalWireCrossings(
+  wireIndex: Int,
+  allPolylines: List<List<WirePoint>>,
+): Map<Int, List<Float>> {
+  val pts = allPolylines.getOrNull(wireIndex) ?: return emptyMap()
+  if (pts.size < 2) return emptyMap()
+  val result = mutableMapOf<Int, List<Float>>()
+  val endpointMargin = 9f
+  for (segIdx in 0 until pts.size - 1) {
+    val a = pts[segIdx]
+    val b = pts[segIdx + 1]
+    if (kotlin.math.abs(a.y - b.y) > 0.5f) continue
+    val minX = kotlin.math.min(a.x, b.x)
+    val maxX = kotlin.math.max(a.x, b.x)
+    if (maxX - minX < endpointMargin * 2f) continue
+    val hy = (a.y + b.y) * 0.5f
+    val crossings = mutableListOf<Float>()
+    for (otherIdx in allPolylines.indices) {
+      if (otherIdx == wireIndex) continue
+      val opts = allPolylines[otherIdx]
+      for (j in 0 until opts.size - 1) {
+        val va = opts[j]
+        val vb = opts[j + 1]
+        if (kotlin.math.abs(va.x - vb.x) > 0.5f) continue
+        val vx = (va.x + vb.x) * 0.5f
+        val minY = kotlin.math.min(va.y, vb.y)
+        val maxY = kotlin.math.max(va.y, vb.y)
+        if (vx > minX + endpointMargin &&
+          vx < maxX - endpointMargin &&
+          hy > minY + endpointMargin &&
+          hy < maxY - endpointMargin
+        ) {
+          crossings.add(vx)
+        }
+      }
+    }
+    if (crossings.isNotEmpty()) {
+      val deduped = mutableListOf<Float>()
+      for (cx in crossings.sorted()) {
+        if (deduped.isEmpty() || kotlin.math.abs(cx - deduped.last()) > 2f) {
+          deduped.add(cx)
+        }
+      }
+      result[segIdx] = deduped
+    }
+  }
+  return result
+}
+
+private data class PlacedOrthoSegment(
+  val isHorizontal: Boolean,
+  val perp: Float,
+  val minAlong: Float,
+  val maxAlong: Float,
+)
+
+private fun hasCollinearOverlap(
+  isHorizontal: Boolean,
+  perp: Float,
+  alongA: Float,
+  alongB: Float,
+  placed: List<PlacedOrthoSegment>,
+  tol: Float = 5.5f,
+  minOverlap: Float = 8f,
+  trimStart: Float = 0f,
+  trimEnd: Float = 0f,
+): Boolean {
+  val totalLen = kotlin.math.abs(alongB - alongA)
+  if (totalLen <= trimStart + trimEnd + minOverlap) return false
+  val dir = if (alongB >= alongA) 1f else -1f
+  val effA = alongA + dir * trimStart
+  val effB = alongB - dir * trimEnd
+  val testMin = kotlin.math.min(effA, effB)
+  val testMax = kotlin.math.max(effA, effB)
+  for (seg in placed) {
+    if (seg.isHorizontal != isHorizontal) continue
+    if (kotlin.math.abs(seg.perp - perp) >= tol) continue
+    val ov = kotlin.math.min(testMax, seg.maxAlong) - kotlin.math.max(testMin, seg.minAlong)
+    if (ov >= minOverlap) return true
+  }
+  return false
+}
+
+private val ORTHO_LANE_DELTAS = floatArrayOf(
+  10f, -10f, 20f, -20f, 30f, -30f, 40f, -40f,
+  50f, -50f, 60f, -60f, 70f, -70f, 80f, -80f,
+  90f, -90f, 100f, -100f, 110f, -110f, 120f, -120f,
+)
+
+private fun separateWireAgainstPlaced(
+  rawPts: List<WirePoint>,
+  placed: List<PlacedOrthoSegment>,
+): List<WirePoint> {
+  if (rawPts.size < 2 || placed.isEmpty()) return rawPts
+  val pts = rawPts.toMutableList()
+  var segIdx = 0
+  var guard = 0
+  val maxSteps = rawPts.size * 4 + 24
+  while (segIdx < pts.size - 1 && guard < maxSteps) {
+    guard++
+    val a = pts[segIdx]
+    val b = pts[segIdx + 1]
+    val isH = kotlin.math.abs(a.y - b.y) <= 0.5f
+    val isV = kotlin.math.abs(a.x - b.x) <= 0.5f
+    if (!isH && !isV) {
+      segIdx++
+      continue
+    }
+    val perp = if (isH) (a.y + b.y) * 0.5f else (a.x + b.x) * 0.5f
+    val alongA = if (isH) a.x else a.y
+    val alongB = if (isH) b.x else b.y
+    val segLen = kotlin.math.abs(alongB - alongA)
+    val touchesStartPin = segIdx == 0
+    val touchesEndPin = segIdx == pts.size - 2
+
+    val trimS = if (touchesStartPin) kotlin.math.min(14f, segLen * 0.25f) else 0f
+    val trimE = if (touchesEndPin) kotlin.math.min(14f, segLen * 0.25f) else 0f
+
+    if (!hasCollinearOverlap(isH, perp, alongA, alongB, placed, trimStart = trimS, trimEnd = trimE)) {
+      segIdx++
+      continue
+    }
+
+    if (!touchesStartPin && !touchesEndPin) {
+      // Interior segment: shift perpendicular along neighboring vertical/horizontal legs
+      val prev = pts[segIdx - 1]
+      val next = pts[segIdx + 2]
+      val prevAlong = if (isH) prev.y else prev.x
+      val nextAlong = if (isH) next.y else next.x
+      var chosenDelta: Float? = null
+      // Pass 1: avoid overlap AND keep neighbor stubs >= 10dp where possible
+      for (d in ORTHO_LANE_DELTAS) {
+        val candPerp = perp + d
+        if (!hasCollinearOverlap(isH, candPerp, alongA, alongB, placed) &&
+          kotlin.math.abs(candPerp - prevAlong) >= 10f &&
+          kotlin.math.abs(candPerp - nextAlong) >= 10f
+        ) {
+          chosenDelta = d
+          break
+        }
+      }
+      // Pass 2: accept any free parallel lane even near neighbor coordinate
+      if (chosenDelta == null) {
+        for (d in ORTHO_LANE_DELTAS) {
+          val candPerp = perp + d
+          if (!hasCollinearOverlap(isH, candPerp, alongA, alongB, placed)) {
+            chosenDelta = d
+            break
+          }
+        }
+      }
+      if (chosenDelta != null) {
+        if (isH) {
+          pts[segIdx] = a.copy(y = perp + chosenDelta)
+          pts[segIdx + 1] = b.copy(y = perp + chosenDelta)
+        } else {
+          pts[segIdx] = a.copy(x = perp + chosenDelta)
+          pts[segIdx + 1] = b.copy(x = perp + chosenDelta)
+        }
+      }
+      segIdx++
+    } else if (segLen >= 28f) {
+      val dir = if (alongB >= alongA) 1f else -1f
+      var chosenDelta: Float? = null
+      var chosenStub = 12f
+      for (d in ORTHO_LANE_DELTAS) {
+        val tier = (kotlin.math.abs(d) / 10f - 1f).coerceAtLeast(0f)
+        val stub = (12f + tier * 7f).coerceAtMost(segLen * 0.30f)
+        val testA = if (touchesStartPin) alongA + dir * stub else alongA
+        val testB = if (touchesEndPin) alongB - dir * stub else alongB
+        val candPerp = perp + d
+        if (kotlin.math.abs(testB - testA) >= 8f &&
+          !hasCollinearOverlap(isH, candPerp, testA, testB, placed)
+        ) {
+          chosenDelta = d
+          chosenStub = stub
+          break
+        }
+      }
+      if (chosenDelta != null) {
+        val targetPerp = perp + chosenDelta
+        val replacement = buildList {
+          if (touchesStartPin && touchesEndPin) {
+            if (isH) {
+              val s1 = a.x + dir * chosenStub
+              val s2 = b.x - dir * chosenStub
+              add(a)
+              add(WirePoint(s1, a.y))
+              add(WirePoint(s1, targetPerp))
+              add(WirePoint(s2, targetPerp))
+              add(WirePoint(s2, b.y))
+              add(b)
+            } else {
+              val s1 = a.y + dir * chosenStub
+              val s2 = b.y - dir * chosenStub
+              add(a)
+              add(WirePoint(a.x, s1))
+              add(WirePoint(targetPerp, s1))
+              add(WirePoint(targetPerp, s2))
+              add(WirePoint(b.x, s2))
+              add(b)
+            }
+          } else if (touchesStartPin) {
+            if (isH) {
+              val s1 = a.x + dir * chosenStub
+              add(a)
+              add(WirePoint(s1, a.y))
+              add(WirePoint(s1, targetPerp))
+              add(WirePoint(b.x, targetPerp))
+            } else {
+              val s1 = a.y + dir * chosenStub
+              add(a)
+              add(WirePoint(a.x, s1))
+              add(WirePoint(targetPerp, s1))
+              add(WirePoint(targetPerp, b.y))
+            }
+          } else {
+            // touchesEndPin only
+            if (isH) {
+              val s2 = b.x - dir * chosenStub
+              add(WirePoint(a.x, targetPerp))
+              add(WirePoint(s2, targetPerp))
+              add(WirePoint(s2, b.y))
+              add(b)
+            } else {
+              val s2 = b.y - dir * chosenStub
+              add(WirePoint(targetPerp, a.y))
+              add(WirePoint(targetPerp, s2))
+              add(WirePoint(b.x, s2))
+              add(b)
+            }
+          }
+        }
+        pts.removeAt(segIdx + 1)
+        pts.removeAt(segIdx)
+        pts.addAll(segIdx, replacement)
+        segIdx += replacement.size - 1
+      } else {
+        segIdx++
+      }
+    } else {
+      segIdx++
+    }
+  }
+  return simplifyOrthogonalPoints(pts)
+}
+
+fun resolveDocumentWirePolylines(
+  wires: List<WireConnection>,
+  compMap: Map<String, PlacedComponent>,
+  activeDrafts: Map<String, List<WirePoint>> = emptyMap(),
+  skipDeconflictWireId: String? = null,
+): Map<String, List<WirePoint>> {
+  if (wires.isEmpty()) return emptyMap()
+  val result = LinkedHashMap<String, List<WirePoint>>(wires.size)
+  val placed = mutableListOf<PlacedOrthoSegment>()
+  for (w in wires) {
+    val fc = compMap[w.fromComponentId] ?: continue
+    val tc = compMap[w.toComponentId] ?: continue
+    val draft = activeDrafts[w.id]
+    val effective = if (draft != null) w.copy(waypoints = draft) else w
+    val basePts = effective.polylinePoints(fc, tc)
+    if (basePts.size < 2) continue
+    val finalPts = if (w.id == skipDeconflictWireId) {
+      basePts
+    } else {
+      separateWireAgainstPlaced(basePts, placed)
+    }
+    result[w.id] = finalPts
+    for (i in 0 until finalPts.size - 1) {
+      val a = finalPts[i]
+      val b = finalPts[i + 1]
+      val isH = kotlin.math.abs(a.y - b.y) <= 0.5f
+      val isV = kotlin.math.abs(a.x - b.x) <= 0.5f
+      if (!isH && !isV) continue
+      val perp = if (isH) (a.y + b.y) * 0.5f else (a.x + b.x) * 0.5f
+      val minAlong = if (isH) kotlin.math.min(a.x, b.x) else kotlin.math.min(a.y, b.y)
+      val maxAlong = if (isH) kotlin.math.max(a.x, b.x) else kotlin.math.max(a.y, b.y)
+      if (maxAlong - minAlong > 1f) {
+        placed.add(PlacedOrthoSegment(isH, perp, minAlong, maxAlong))
+      }
+    }
+  }
+  return result
+}
+
+@JsonClass(generateAdapter = true)
 data class WireConnection(
   val id: String,
   val fromComponentId: String,
@@ -325,7 +716,50 @@ data class WireConnection(
   val toPinId: String,
   val wireColor: WireColor = WireColor.RED,
   val gauge: WireGauge = WireGauge.AWG_18,
-)
+  val waypoints: List<WirePoint> = emptyList(),
+) {
+  fun polylinePoints(fromComp: PlacedComponent, toComp: PlacedComponent): List<WirePoint> {
+    val (x1, y1) = ComponentPinCatalog.pinOffset(fromComp, fromPinId)
+    val (x2, y2) = ComponentPinCatalog.pinOffset(toComp, toPinId)
+    val fromSide = ComponentPinCatalog.pinSide(fromComp, fromPinId)
+    val toSide = ComponentPinCatalog.pinSide(toComp, toPinId)
+    val startHorizontal = fromSide == PinSide.LEFT || fromSide == PinSide.RIGHT
+    if (waypoints.isNotEmpty()) {
+      return orthogonalizeAnchors(
+        anchors = buildList(waypoints.size + 2) {
+          add(WirePoint(x1, y1))
+          addAll(waypoints)
+          add(WirePoint(x2, y2))
+        },
+        startHorizontal = startHorizontal,
+      )
+    }
+    val toVertical = toSide == PinSide.TOP || toSide == PinSide.BOTTOM
+    val bends = when {
+      !startHorizontal && toVertical -> {
+        val midY = (y1 + y2) / 2f
+        listOf(WirePoint(x1, midY), WirePoint(x2, midY))
+      }
+      startHorizontal && toVertical -> {
+        listOf(WirePoint(x2, y1))
+      }
+      !startHorizontal && !toVertical -> {
+        listOf(WirePoint(x1, y2))
+      }
+      else -> {
+        val midX = (x1 + x2) / 2f
+        listOf(WirePoint(midX, y1), WirePoint(midX, y2))
+      }
+    }
+    return simplifyOrthogonalPoints(
+      buildList(bends.size + 2) {
+        add(WirePoint(x1, y1))
+        addAll(bends)
+        add(WirePoint(x2, y2))
+      }
+    )
+  }
+}
 
 @JsonClass(generateAdapter = true)
 data class HarnessDocument(
@@ -640,11 +1074,14 @@ object ComponentPinCatalog {
     )
   }
 
+  fun pinSide(component: PlacedComponent, pinId: String): PinSide =
+    pinsFor(component).firstOrNull { it.id == pinId }?.side ?: PinSide.RIGHT
+
   fun pinOffset(component: PlacedComponent, pinId: String): Pair<Float, Float> {
     val pin = pinsFor(component).firstOrNull { it.id == pinId }
       ?: return component.x to component.y
-    val w = component.type.widthDp
-    val h = component.type.heightDp
+    val w = component.scaledWidthDp()
+    val h = component.scaledHeightDp()
     return when (pin.side) {
       PinSide.LEFT -> component.x to (component.y + h * pin.offsetFraction)
       PinSide.RIGHT -> (component.x + w) to (component.y + h * pin.offsetFraction)
