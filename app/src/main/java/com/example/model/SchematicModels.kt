@@ -1158,6 +1158,53 @@ fun resolveDocumentWirePolylines(
   return result
 }
 
+fun resolveWirePolylinesDuringDrag(
+  wires: List<WireConnection>,
+  compMap: Map<String, PlacedComponent>,
+  baseResolved: Map<String, List<WirePoint>>,
+  movingIds: Set<String>,
+  deltaXDp: Float,
+  deltaYDp: Float,
+): Map<String, List<WirePoint>> {
+  if (wires.isEmpty()) return emptyMap()
+  if (movingIds.isEmpty() || (deltaXDp == 0f && deltaYDp == 0f)) return baseResolved
+  val result = LinkedHashMap<String, List<WirePoint>>(wires.size)
+  var shiftedObstacles: List<ComponentObstacleBox>? = null
+  for (w in wires) {
+    val fc = compMap[w.fromComponentId] ?: continue
+    val tc = compMap[w.toComponentId] ?: continue
+    val fromMoved = fc.id in movingIds
+    val toMoved = tc.id in movingIds
+    val pts = when {
+      !fromMoved && !toMoved -> baseResolved[w.id] ?: w.polylinePoints(fc, tc)
+      fromMoved && toMoved -> {
+        val base = baseResolved[w.id] ?: w.polylinePoints(fc, tc)
+        base.map { pt -> WirePoint(pt.x + deltaXDp, pt.y + deltaYDp) }
+      }
+      else -> {
+        val obs = shiftedObstacles ?: compMap.values.map { c ->
+          val sx = if (c.id in movingIds) c.x + deltaXDp else c.x
+          val sy = if (c.id in movingIds) c.y + deltaYDp else c.y
+          ComponentObstacleBox(
+            id = c.id,
+            left = sx,
+            top = sy,
+            right = sx + c.scaledWidthDp(),
+            bottom = sy + c.scaledHeightDp(),
+          )
+        }.also { shiftedObstacles = it }
+        val fcEff = if (fromMoved) fc.copy(x = fc.x + deltaXDp, y = fc.y + deltaYDp) else fc
+        val tcEff = if (toMoved) tc.copy(x = tc.x + deltaXDp, y = tc.y + deltaYDp) else tc
+        avoidComponentObstacles(w.polylinePoints(fcEff, tcEff), obs)
+      }
+    }
+    if (pts.size >= 2) {
+      result[w.id] = pts
+    }
+  }
+  return result
+}
+
 @JsonClass(generateAdapter = true)
 data class WireConnection(
   val id: String,

@@ -53,12 +53,14 @@ import com.example.model.ComponentPinCatalog
 import com.example.model.GearShiftPress
 import com.example.model.HarnessDocument
 import com.example.model.PinSide
+import com.example.model.PlacedComponent
 import com.example.model.WireColor
 import com.example.model.WireConnection
 import com.example.model.WirePoint
 import com.example.model.computeHorizontalWireCrossings
 import com.example.model.orthogonalizeAnchors
 import com.example.model.resolveDocumentWirePolylines
+import com.example.model.resolveWirePolylinesDuringDrag
 import com.example.sim.SignalKind
 import com.example.sim.SimulationSnapshot
 import com.example.sim.WireHealthStatus
@@ -97,6 +99,15 @@ private data class WireHandleDragState(
   val draftWaypoints: List<WirePoint>,
   val currentX: Float,
   val currentY: Float,
+)
+
+private data class ActiveComponentMoveDrag(
+  val primaryComponentId: String,
+  val movingIds: Set<String>,
+  val anchorComponents: List<PlacedComponent>,
+  val deltaXDp: Float = 0f,
+  val deltaYDp: Float = 0f,
+  val committed: Boolean = false,
 )
 
 private data class BridgeOverlayDraw(
@@ -151,11 +162,19 @@ fun SchematicCanvas(
   var tapWireSource by remember { mutableStateOf<Pair<String, String>?>(null) }
   var tapWireWaypoints by remember { mutableStateOf<List<WirePoint>>(emptyList()) }
   var wireHandleDrag by remember { mutableStateOf<WireHandleDragState?>(null) }
+  val activeMoveDragState = remember { mutableStateOf<ActiveComponentMoveDrag?>(null) }
 
   LaunchedEffect(editorMode) {
+    activeMoveDragState.value = null
     if (editorMode != EditorMode.WIRE) {
       tapWireSource = null
       tapWireWaypoints = emptyList()
+    }
+  }
+  LaunchedEffect(document.components) {
+    val cur = activeMoveDragState.value
+    if (cur != null && cur.committed && document.components !== cur.anchorComponents) {
+      activeMoveDragState.value = null
     }
   }
   LaunchedEffect(selectedWireId) {
@@ -171,6 +190,20 @@ fun SchematicCanvas(
       activeDrafts = drafts,
       skipDeconflictWireId = wireHandleDrag?.wireId,
     )
+  }
+  val cachedResolvedWires = remember(document.wires, resolvedWirePolylines) {
+    val pairs = ArrayList<Pair<WireConnection, List<WirePoint>>>(document.wires.size)
+    val polylines = ArrayList<List<WirePoint>>(document.wires.size)
+    for (w in document.wires) {
+      val pts = resolvedWirePolylines[w.id] ?: continue
+      if (pts.size < 2) continue
+      pairs.add(w to pts)
+      polylines.add(pts)
+    }
+    val crossings = polylines.indices.map { idx ->
+      computeHorizontalWireCrossings(idx, polylines)
+    }
+    pairs to crossings
   }
 
   fun findClosestPin(worldX: Float, worldY: Float, excludeCompId: String? = null, excludePinId: String? = null): Pair<String, String>? {
@@ -190,13 +223,19 @@ fun SchematicCanvas(
     return best
   }
 
-  fun findClosestWire(worldX: Float, worldY: Float): String? {
+  fun findClosestWire(
+    worldX: Float,
+    worldY: Float,
+    wires: List<WireConnection>,
+    curCompMap: Map<String, PlacedComponent>,
+    polylines: Map<String, List<WirePoint>>,
+  ): String? {
     var bestDist = 20f
     var bestId: String? = null
-    for (w in document.wires) {
-      val fc = compMap[w.fromComponentId] ?: continue
-      val tc = compMap[w.toComponentId] ?: continue
-      val pts = resolvedWirePolylines[w.id] ?: w.polylinePoints(fc, tc)
+    for (w in wires) {
+      val fc = curCompMap[w.fromComponentId] ?: continue
+      val tc = curCompMap[w.toComponentId] ?: continue
+      val pts = polylines[w.id] ?: w.polylinePoints(fc, tc)
       for (i in 0 until pts.size - 1) {
         val d = distPointToSegment(worldX, worldY, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y)
         if (d < bestDist) {
@@ -211,16 +250,23 @@ fun SchematicCanvas(
   val latestPan by rememberUpdatedState(panOffset)
   val latestZoom by rememberUpdatedState(zoomScale)
   val latestEditorMode by rememberUpdatedState(editorMode)
+  val latestDocument by rememberUpdatedState(document)
+  val latestCompMap by rememberUpdatedState(compMap)
+  val latestResolvedWirePolylines by rememberUpdatedState(resolvedWirePolylines)
+  val latestSelectedComponentId by rememberUpdatedState(selectedComponentId)
+  val latestGroupSelectionIds by rememberUpdatedState(groupSelectionIds)
 
   Box(
     modifier = modifier
       .fillMaxSize()
       .background(BlueprintVoid)
       .testTag("schematic_canvas")
-      .pointerInput(panOffset, zoomScale, document.wires, editorMode) {
+      .pointerInput(Unit) {
         detectTapGestures { tapOffset ->
-          val worldX = (tapOffset.x - panOffset.x) / (zoomScale * density.density)
-          val worldY = (tapOffset.y - panOffset.y) / (zoomScale * density.density)
+          val curPan = latestPan
+          val curZoom = latestZoom
+          val worldX = (tapOffset.x - curPan.x) / (curZoom * density.density)
+          val worldY = (tapOffset.y - curPan.y) / (curZoom * density.density)
           if (latestEditorMode == EditorMode.WIRE && tapWireSource != null) {
             tapWireWaypoints = tapWireWaypoints + WirePoint(
               x = (worldX * 2f).roundToInt() / 2f,
@@ -228,7 +274,13 @@ fun SchematicCanvas(
             )
             return@detectTapGestures
           }
-          val hitWire = findClosestWire(worldX, worldY)
+          val hitWire = findClosestWire(
+            worldX = worldX,
+            worldY = worldY,
+            wires = latestDocument.wires,
+            curCompMap = latestCompMap,
+            polylines = latestResolvedWirePolylines,
+          )
           if (hitWire != null) {
             onSelectWire(hitWire)
           } else {
@@ -279,15 +331,21 @@ fun SchematicCanvas(
         my += majorStep
       }
 
+      val activeDrag = activeMoveDragState.value
+      val isActiveDrag = activeDrag != null && activeDrag.anchorComponents === latestDocument.components
+      val dragIds = if (isActiveDrag) activeDrag!!.movingIds else emptySet()
+      val dragDx = if (isActiveDrag) activeDrag!!.deltaXDp else 0f
+      val dragDy = if (isActiveDrag) activeDrag!!.deltaYDp else 0f
+
       // Draw dashed bounding frames around persistent groups & active Group Mode selection
       val groupDash = previewDashEffect
       val groupedClusters = document.components.filter { it.groupId != null }.groupBy { it.groupId }
       groupedClusters.values.forEach { members ->
         if (members.size >= 2) {
-          val minX = members.minOf { it.x } - 10f
-          val minY = members.minOf { it.y } - 10f
-          val maxX = members.maxOf { it.x + it.scaledWidthDp() } + 10f
-          val maxY = members.maxOf { it.y + it.scaledHeightDp() } + 10f
+          val minX = members.minOf { if (it.id in dragIds) it.x + dragDx else it.x } - 10f
+          val minY = members.minOf { if (it.id in dragIds) it.y + dragDy else it.y } - 10f
+          val maxX = members.maxOf { (if (it.id in dragIds) it.x + dragDx else it.x) + it.scaledWidthDp() } + 10f
+          val maxY = members.maxOf { (if (it.id in dragIds) it.y + dragDy else it.y) + it.scaledHeightDp() } + 10f
           val sx = panOffset.x + minX * pxPerDp
           val sy = panOffset.y + minY * pxPerDp
           val sw = (maxX - minX) * pxPerDp
@@ -310,10 +368,10 @@ fun SchematicCanvas(
       if (groupSelectionIds.size >= 2) {
         val selMembers = document.components.filter { it.id in groupSelectionIds }
         if (selMembers.size >= 2) {
-          val minX = selMembers.minOf { it.x } - 14f
-          val minY = selMembers.minOf { it.y } - 14f
-          val maxX = selMembers.maxOf { it.x + it.scaledWidthDp() } + 14f
-          val maxY = selMembers.maxOf { it.y + it.scaledHeightDp() } + 14f
+          val minX = selMembers.minOf { if (it.id in dragIds) it.x + dragDx else it.x } - 14f
+          val minY = selMembers.minOf { if (it.id in dragIds) it.y + dragDy else it.y } - 14f
+          val maxX = selMembers.maxOf { (if (it.id in dragIds) it.x + dragDx else it.x) + it.scaledWidthDp() } + 14f
+          val maxY = selMembers.maxOf { (if (it.id in dragIds) it.y + dragDy else it.y) + it.scaledHeightDp() } + 14f
           val sx = panOffset.x + minX * pxPerDp
           val sy = panOffset.y + minY * pxPerDp
           val sw = (maxX - minX) * pxPerDp
@@ -343,13 +401,29 @@ fun SchematicCanvas(
       val animTimeSec = if (hasAnimatedOverlay) animTimeProvider() else 0f
       val thermalPulse = (0.5f + 0.5f * sin(2.0 * PI * 2.2 * animTimeSec)).toFloat()
 
-      val resolvedWires = mutableListOf<Pair<WireConnection, List<WirePoint>>>()
-      val allWorldPolylines = mutableListOf<List<WirePoint>>()
-      for (w in document.wires) {
-        val worldPts = resolvedWirePolylines[w.id] ?: continue
-        if (worldPts.size < 2) continue
-        resolvedWires.add(w to worldPts)
-        allWorldPolylines.add(worldPts)
+      val (resolvedWires, crossingsByWireIdx) = if (isActiveDrag && (dragDx != 0f || dragDy != 0f)) {
+        val dragPolyMap = resolveWirePolylinesDuringDrag(
+          wires = document.wires,
+          compMap = compMap,
+          baseResolved = resolvedWirePolylines,
+          movingIds = dragIds,
+          deltaXDp = dragDx,
+          deltaYDp = dragDy,
+        )
+        val pairs = ArrayList<Pair<WireConnection, List<WirePoint>>>(document.wires.size)
+        val polylines = ArrayList<List<WirePoint>>(document.wires.size)
+        for (w in document.wires) {
+          val pts = dragPolyMap[w.id] ?: continue
+          if (pts.size < 2) continue
+          pairs.add(w to pts)
+          polylines.add(pts)
+        }
+        val crossings = polylines.indices.map { idx ->
+          computeHorizontalWireCrossings(idx, polylines)
+        }
+        pairs to crossings
+      } else {
+        cachedResolvedWires
       }
 
       val bridgeOverlays = mutableListOf<BridgeOverlayDraw>()
@@ -357,7 +431,7 @@ fun SchematicCanvas(
 
       for (wireIndex in resolvedWires.indices) {
         val (w, worldPts) = resolvedWires[wireIndex]
-        val crossingsMap = computeHorizontalWireCrossings(wireIndex, allWorldPolylines)
+        val crossingsMap = crossingsByWireIdx[wireIndex]
         val screenPts = worldPts.map { pt ->
           Offset(panOffset.x + pt.x * pxPerDp, panOffset.y + pt.y * pxPerDp)
         }
@@ -735,7 +809,80 @@ fun SchematicCanvas(
             onToggleAction = { onToggleComponentAction(comp.id) },
             onPushButtonPress = { pressed -> onPushButtonPress(comp.id, pressed) },
             onGearShiftPress = { dir -> onTriggerGearSwitch(comp.id, dir) },
-            onMoveDrag = { dx, dy, end -> onMoveComponent(comp.id, dx, dy, end) },
+            onMoveDrag = { dxDp, dyDp, end ->
+              val currentDoc = latestDocument
+              val curDrag = activeMoveDragState.value
+              val movingIds: Set<String> = if (
+                curDrag != null &&
+                curDrag.primaryComponentId == comp.id &&
+                curDrag.anchorComponents === currentDoc.components
+              ) {
+                if (latestEditorMode == EditorMode.GROUP) {
+                  curDrag.movingIds + latestGroupSelectionIds
+                } else {
+                  curDrag.movingIds
+                }
+              } else {
+                when (latestEditorMode) {
+                  EditorMode.GROUP -> {
+                    val sel = latestGroupSelectionIds
+                    if (comp.id in sel) sel else sel + comp.id
+                  }
+                  else -> {
+                    val gid = comp.groupId
+                    if (gid != null) {
+                      currentDoc.components.filter { it.groupId == gid }.map { it.id }.toSet()
+                    } else {
+                      setOf(comp.id)
+                    }
+                  }
+                }
+              }
+              if (!end) {
+                activeMoveDragState.value = ActiveComponentMoveDrag(
+                  primaryComponentId = comp.id,
+                  movingIds = movingIds,
+                  anchorComponents = currentDoc.components,
+                  deltaXDp = dxDp,
+                  deltaYDp = dyDp,
+                  committed = false,
+                )
+              } else {
+                val willChangeDoc = (dxDp != 0f || dyDp != 0f) && currentDoc.components.any { c ->
+                  if (c.id !in movingIds) false
+                  else {
+                    val sx = ((c.x + dxDp) / 20f).roundToInt() * 20f
+                    val sy = ((c.y + dyDp) / 20f).roundToInt() * 20f
+                    sx != c.x || sy != c.y
+                  }
+                }
+                if (willChangeDoc) {
+                  activeMoveDragState.value = ActiveComponentMoveDrag(
+                    primaryComponentId = comp.id,
+                    movingIds = movingIds,
+                    anchorComponents = currentDoc.components,
+                    deltaXDp = dxDp,
+                    deltaYDp = dyDp,
+                    committed = true,
+                  )
+                  onTransformStart()
+                  onMoveComponent(comp.id, dxDp, dyDp, true)
+                } else {
+                  activeMoveDragState.value = null
+                }
+                if (latestEditorMode == EditorMode.MOVE && latestSelectedComponentId != comp.id) {
+                  onSelectComponent(comp.id)
+                }
+              }
+            },
+            dragOffsetDpProvider = {
+              val cur = activeMoveDragState.value
+              if (cur != null && cur.anchorComponents === latestDocument.components && comp.id in cur.movingIds) {
+                Offset(cur.deltaXDp, cur.deltaYDp)
+              } else {
+                Offset.Zero
+              }
+            },
             onTransformStart = onTransformStart,
             onResizeScale = { newScale -> onResizeComponent(comp.id, newScale) },
             onPinDragStart = { pinId, sx, sy ->

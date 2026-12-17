@@ -33,6 +33,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -88,6 +89,7 @@ fun ComponentNodeCard(
   onPushButtonPress: (Boolean) -> Unit,
   onGearShiftPress: (GearShiftPress) -> Unit = {},
   onMoveDrag: (dxDp: Float, dyDp: Float, end: Boolean) -> Unit,
+  dragOffsetDpProvider: () -> Offset = { Offset.Zero },
   onTransformStart: () -> Unit = {},
   onResizeScale: (Float) -> Unit = {},
   onPinDragStart: (pinId: String, startWorldX: Float, startWorldY: Float) -> Unit,
@@ -129,16 +131,17 @@ fun ComponentNodeCard(
     EditorMode.MOVE -> Modifier.pointerInput(component.id, editorMode) {
       awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = true)
-        latestOnSelect()
+        down.consume()
         var dragStarted = false
-        var totalMovedPx = 0f
-        var prevPos = down.position
+        val startPos = down.position
+        var lastDxDp = 0f
+        var lastDyDp = 0f
         while (true) {
           val event = awaitPointerEvent()
           val activePointers = event.changes.count { it.pressed }
           if (activePointers > 1) {
             if (dragStarted) {
-              latestOnMoveDrag(0f, 0f, true)
+              latestOnMoveDrag(lastDxDp, lastDyDp, true)
             }
             break
           }
@@ -146,26 +149,23 @@ fun ComponentNodeCard(
           if (!change.pressed) {
             change.consume()
             if (dragStarted) {
-              latestOnMoveDrag(0f, 0f, true)
+              val finalDxDp = (change.position.x - startPos.x) / density.density
+              val finalDyDp = (change.position.y - startPos.y) / density.density
+              latestOnMoveDrag(finalDxDp, finalDyDp, true)
+            } else {
+              latestOnSelect()
             }
             break
           }
-          val delta = change.position - prevPos
-          prevPos = change.position
-          if (delta != Offset.Zero) {
-            totalMovedPx += delta.getDistance()
-            if (!dragStarted && totalMovedPx >= 2.5f) {
-              dragStarted = true
-              latestOnTransformStart()
-            }
-            if (dragStarted) {
-              change.consume()
-              latestOnMoveDrag(
-                delta.x / density.density,
-                delta.y / density.density,
-                false,
-              )
-            }
+          val totalDeltaPx = change.position - startPos
+          change.consume()
+          if (!dragStarted && totalDeltaPx.getDistance() >= 1.0f) {
+            dragStarted = true
+          }
+          if (dragStarted) {
+            lastDxDp = totalDeltaPx.x / density.density
+            lastDyDp = totalDeltaPx.y / density.density
+            latestOnMoveDrag(lastDxDp, lastDyDp, false)
           }
         }
       }
@@ -173,15 +173,17 @@ fun ComponentNodeCard(
     EditorMode.GROUP -> Modifier.pointerInput(component.id, editorMode) {
       awaitEachGesture {
         val down = awaitFirstDown(requireUnconsumed = true)
+        down.consume()
         var dragStarted = false
-        var totalMovedPx = 0f
-        var prevPos = down.position
+        val startPos = down.position
+        var lastDxDp = 0f
+        var lastDyDp = 0f
         while (true) {
           val event = awaitPointerEvent()
           val activePointers = event.changes.count { it.pressed }
           if (activePointers > 1) {
             if (dragStarted) {
-              latestOnMoveDrag(0f, 0f, true)
+              latestOnMoveDrag(lastDxDp, lastDyDp, true)
             }
             break
           }
@@ -189,29 +191,24 @@ fun ComponentNodeCard(
           if (!change.pressed) {
             change.consume()
             if (dragStarted) {
-              latestOnMoveDrag(0f, 0f, true)
+              val finalDxDp = (change.position.x - startPos.x) / density.density
+              val finalDyDp = (change.position.y - startPos.y) / density.density
+              latestOnMoveDrag(finalDxDp, finalDyDp, true)
             } else {
               latestOnToggleGroupMember()
             }
             break
           }
-          val delta = change.position - prevPos
-          prevPos = change.position
-          if (delta != Offset.Zero) {
-            totalMovedPx += delta.getDistance()
-            if (!dragStarted && totalMovedPx >= 3.5f) {
-              dragStarted = true
-              if (!latestIsGroupSelected) latestOnToggleGroupMember()
-              latestOnTransformStart()
-            }
-            if (dragStarted) {
-              change.consume()
-              latestOnMoveDrag(
-                delta.x / density.density,
-                delta.y / density.density,
-                false,
-              )
-            }
+          val totalDeltaPx = change.position - startPos
+          change.consume()
+          if (!dragStarted && totalDeltaPx.getDistance() >= 2.5f) {
+            dragStarted = true
+            if (!latestIsGroupSelected) latestOnToggleGroupMember()
+          }
+          if (dragStarted) {
+            lastDxDp = totalDeltaPx.x / density.density
+            lastDyDp = totalDeltaPx.y / density.density
+            latestOnMoveDrag(lastDxDp, lastDyDp, false)
           }
         }
       }
@@ -231,6 +228,15 @@ fun ComponentNodeCard(
       .then(outerMoveGroupModifier)
       .testTag("component_${component.id}")
   ) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .graphicsLayer {
+          val dragDp = dragOffsetDpProvider()
+          translationX = dragDp.x * density.density
+          translationY = dragDp.y * density.density
+        }
+    ) {
     // Glowing light / spark aura behind card
     val lightGlow = runtimeState?.lightIntensity ?: 0f
     if (lightGlow > 0.05f || runtimeState?.sparkActive == true) {
@@ -918,6 +924,7 @@ fun ComponentNodeCard(
           )
         }
       }
+    }
     }
   }
 }

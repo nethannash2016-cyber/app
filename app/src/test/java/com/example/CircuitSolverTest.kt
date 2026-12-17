@@ -26,6 +26,7 @@ import com.example.model.WirePoint
 import com.example.model.computeHorizontalWireCrossings
 import com.example.model.orthogonalizeAnchors
 import com.example.model.resolveDocumentWirePolylines
+import com.example.model.resolveWirePolylinesDuringDrag
 import com.example.sim.MotorcycleCircuitSolver
 import com.example.sim.WireHealthStatus
 import com.example.ui.EditorMode
@@ -1778,5 +1779,50 @@ class CircuitSolverTest {
       }
     }
     assertEquals(backWire.fromComponentId, "dst")
+  }
+
+  @Test
+  fun `resolveWirePolylinesDuringDrag shifts moving endpoints rigidly or incrementally without recomputing static wires`() {
+    val c1 = PlacedComponent("b1", ComponentType.BATTERY_12V, x = 40f, y = 100f)
+    val c2 = PlacedComponent("f1", ComponentType.MAIN_FUSE, x = 240f, y = 100f)
+    val c3 = PlacedComponent("h1", ComponentType.HORN, x = 440f, y = 240f)
+    val c4 = PlacedComponent("k1", ComponentType.IGNITION_SWITCH, x = 40f, y = 320f)
+    val wMoving = WireConnection("w_move", "b1", "POS", "f1", "IN")
+    val wStatic = WireConnection("w_stat", "h1", "PWR", "k1", "BAT")
+    val wGroup = WireConnection("w_grp", "b1", "NEG", "f1", "OUT")
+    val comps = listOf(c1, c2, c3, c4)
+    val compMap = comps.associateBy { it.id }
+    val wires = listOf(wMoving, wStatic, wGroup)
+    val baseResolved = resolveDocumentWirePolylines(wires, compMap)
+
+    // Drag only b1 by (+50, +30): w_stat stays identical reference, w_move follows new b1 pin pos
+    val singleDrag = resolveWirePolylinesDuringDrag(
+      wires = wires,
+      compMap = compMap,
+      baseResolved = baseResolved,
+      movingIds = setOf("b1"),
+      deltaXDp = 50f,
+      deltaYDp = 30f,
+    )
+    assertTrue("Static wire should reuse existing polyline", singleDrag["w_stat"] === baseResolved["w_stat"])
+    val movedB1 = c1.copy(x = c1.x + 50f, y = c1.y + 30f)
+    val (expStartX, expStartY) = ComponentPinCatalog.pinOffset(movedB1, "POS")
+    assertEquals(expStartX, singleDrag.getValue("w_move").first().x, 0.05f)
+    assertEquals(expStartY, singleDrag.getValue("w_move").first().y, 0.05f)
+
+    // Drag group {b1, f1} by (+40, -20): w_move and w_grp both endpoints shift rigidly
+    val groupDrag = resolveWirePolylinesDuringDrag(
+      wires = wires,
+      compMap = compMap,
+      baseResolved = baseResolved,
+      movingIds = setOf("b1", "f1"),
+      deltaXDp = 40f,
+      deltaYDp = -20f,
+    )
+    val basePts = baseResolved.getValue("w_move")
+    val grpPts = groupDrag.getValue("w_move")
+    assertEquals(basePts.size, grpPts.size)
+    assertEquals(basePts.first().x + 40f, grpPts.first().x, 0.05f)
+    assertEquals(basePts.first().y - 20f, grpPts.first().y, 0.05f)
   }
 }
