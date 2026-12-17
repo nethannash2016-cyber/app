@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -36,6 +38,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -54,6 +57,7 @@ import com.example.ui.EditorMode
 import com.example.ui.theme.BlueprintBorder
 import com.example.ui.theme.BlueprintSurface
 import com.example.ui.theme.BlueprintSurfaceElevated
+import com.example.ui.theme.BlueprintVoid
 import com.example.ui.theme.BrakeRed
 import com.example.ui.theme.CdiViolet
 import com.example.ui.theme.FaultCrimson
@@ -280,10 +284,109 @@ fun ComponentNodeCard(
       }
     }
 
-    val outerPadDp = (8f * scale.coerceIn(0.75f, 1.2f)).dp
+    val isTerminalStrip = component.type == ComponentType.TERMINAL_BLOCK
+    val outerPadDp = if (isTerminalStrip) {
+      (5f * scale.coerceIn(0.75f, 1.2f)).dp
+    } else {
+      (8f * scale.coerceIn(0.75f, 1.2f)).dp
+    }
     val innerPadHDp = (8f * scale.coerceIn(0.75f, 1.3f)).dp
     val innerPadVDp = (6f * scale.coerceIn(0.75f, 1.3f)).dp
 
+    if (isTerminalStrip) {
+      // Slim Barrier Terminal Strip card (no default component title or footer word)
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(outerPadDp)
+          .shadow(if (isSelected) 10.dp else 4.dp, RoundedCornerShape(7.dp))
+          .clip(RoundedCornerShape(7.dp))
+          .background(Color.Transparent)
+          .border(
+            width = if (isSelected) 2.dp else 1.dp,
+            color = if (isSelected || isGroupSelected || runtimeState?.isFaulted == true) borderColor else Color.Transparent,
+            shape = RoundedCornerShape(7.dp),
+          )
+          .then(cardGesturesModifier)
+          .padding(2.dp),
+      ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+          drawMotorcyclePartArtwork(
+            type = component.type,
+            component = component,
+            runtimeState = runtimeState,
+            animTime = animTimeProvider(),
+            engineRpm = engineRpm,
+          )
+        }
+        if (component.customMarking.isNotBlank()) {
+          Box(
+            modifier = Modifier
+              .align(Alignment.Center)
+              .clip(RoundedCornerShape(4.dp))
+              .background(BlueprintVoid.copy(alpha = 0.86f))
+              .border(0.8.dp, SparkAmber.copy(alpha = 0.7f), RoundedCornerShape(4.dp))
+              .padding(horizontal = 5.dp, vertical = 1.dp)
+          ) {
+            Text(
+              text = component.customMarking,
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontWeight = FontWeight.Bold,
+                fontSize = (8.5f * textScale).sp,
+              ),
+              color = SparkAmberGlow,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+            )
+          }
+        }
+        Row(
+          modifier = Modifier
+            .align(Alignment.TopEnd)
+            .padding(2.dp),
+          horizontalArrangement = Arrangement.spacedBy(3.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          if (component.groupName != null || isGroupSelected) {
+            Box(
+              modifier = Modifier
+                .clip(RoundedCornerShape(4.dp))
+                .background(
+                  if (isGroupSelected) GroundEmerald.copy(alpha = 0.24f) else VoltCyan.copy(alpha = 0.16f)
+                )
+                .border(
+                  0.7.dp,
+                  if (isGroupSelected) GroundEmerald else VoltCyan.copy(alpha = 0.65f),
+                  RoundedCornerShape(4.dp),
+                )
+                .padding(horizontal = 4.dp, vertical = 1.dp)
+            ) {
+              Text(
+                text = component.groupName?.take(8) ?: "SEL",
+                style = MaterialTheme.typography.labelSmall.copy(
+                  fontSize = 7.sp,
+                  fontWeight = FontWeight.Bold,
+                ),
+                color = if (isGroupSelected) GroundEmerald else VoltCyan,
+                maxLines = 1,
+              )
+            }
+          }
+          Box(
+            modifier = Modifier
+              .size((6f * scale.coerceIn(0.8f, 1.3f)).dp)
+              .clip(CircleShape)
+              .background(
+                when {
+                  runtimeState?.isFaulted == true -> FaultCrimson
+                  runtimeState?.isEnergized == true -> GroundEmerald
+                  else -> Color(0xFF334155)
+                }
+              )
+          )
+        }
+      }
+    } else {
     // Card Body
     Column(
       modifier = Modifier
@@ -302,17 +405,21 @@ fun ComponentNodeCard(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
       ) {
-        Text(
-          text = component.label,
-          style = MaterialTheme.typography.labelSmall.copy(
-            fontWeight = FontWeight.Bold,
-            fontSize = (9f * textScale).sp,
-          ),
-          color = if (isSelected) SparkAmber else TextSecondary,
-          maxLines = 1,
-          overflow = TextOverflow.Ellipsis,
-          modifier = Modifier.weight(1f),
-        )
+        if (component.customMarking.isNotBlank()) {
+          Text(
+            text = component.customMarking,
+            style = MaterialTheme.typography.labelSmall.copy(
+              fontWeight = FontWeight.Bold,
+              fontSize = (9f * textScale).sp,
+            ),
+            color = if (isSelected) SparkAmberGlow else SparkAmber,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+          )
+        } else {
+          Spacer(modifier = Modifier.weight(1f))
+        }
         if (component.groupName != null || isGroupSelected) {
           Box(
             modifier = Modifier
@@ -388,35 +495,34 @@ fun ComponentNodeCard(
                 .padding(bottom = 2.dp),
             )
           }
+          ComponentType.REGULATOR_RECTIFIER -> {
+            val active = runtimeState?.isEnergized == true
+            Text(
+              text = component.regulatorType.shortLabel,
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = (8f * textScale).sp,
+                fontWeight = FontWeight.ExtraBold,
+                fontFamily = FontFamily.Monospace,
+              ),
+              color = if (active) GroundEmerald else VoltCyan,
+              modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 2.dp),
+            )
+          }
           ComponentType.NE555_DELAY_OFF,
           ComponentType.NE555_DELAY_ON,
           ComponentType.MONOSTABLE_TIMER -> {
             val outActive = runtimeState?.relayEnergized == true
-            val titleText = when (component.type) {
-              ComponentType.NE555_DELAY_ON -> "NE555 ON"
-              ComponentType.NE555_DELAY_OFF -> "NE555 OFF"
-              ComponentType.MONOSTABLE_TIMER -> "MONO 1-SHOT"
-              else -> "555"
-            }
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-              Text(
-                text = titleText,
-                style = MaterialTheme.typography.labelSmall.copy(
-                  fontSize = (7.5f * textScale).sp,
-                  fontWeight = FontWeight.Bold,
-                  fontFamily = FontFamily.Monospace,
-                ),
-                color = if (outActive) GroundEmerald else SparkAmberGlow,
-              )
-              Text(
-                text = "${"%.1f".format(component.timerDelaySec)}s",
-                style = MaterialTheme.typography.labelSmall.copy(
-                  fontSize = (8f * textScale).sp,
-                  fontWeight = FontWeight.Bold,
-                ),
-                color = TextPrimary,
-              )
-            }
+            Text(
+              text = "${"%.1f".format(component.timerDelaySec)}s",
+              style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = (9f * textScale).sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+              ),
+              color = if (outActive) GroundEmerald else TextPrimary,
+            )
           }
           ComponentType.TRANSMISSION_GEARBOX -> {
             val gearChar = if (component.currentGear == 0) "N" else component.currentGear.toString()
@@ -703,19 +809,23 @@ fun ComponentNodeCard(
         }
       }
 
-      // Live Telemetry / Status footer
-      Text(
-        text = runtimeState?.statusText ?: component.type.shortTag,
-        style = MaterialTheme.typography.labelSmall.copy(fontSize = (9f * textScale).sp),
-        color = when {
-          runtimeState?.isFaulted == true -> FaultCrimson
-          runtimeState?.sparkActive == true -> VoltCyan
-          runtimeState?.isEnergized == true -> SparkAmberGlow
-          else -> TextPrimary.copy(alpha = 0.72f)
-        },
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-      )
+      // Live Telemetry / Status footer (never fallback to default part name)
+      val footerText = runtimeState?.statusText
+      if (!footerText.isNullOrBlank()) {
+        Text(
+          text = footerText,
+          style = MaterialTheme.typography.labelSmall.copy(fontSize = (9f * textScale).sp),
+          color = when {
+            runtimeState?.isFaulted == true -> FaultCrimson
+            runtimeState?.sparkActive == true -> VoltCyan
+            runtimeState?.isEnergized == true -> SparkAmberGlow
+            else -> TextPrimary.copy(alpha = 0.72f)
+          },
+          maxLines = 1,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+    }
     }
 
     val pinsInteractive = editorMode != EditorMode.MOVE && editorMode != EditorMode.GROUP
@@ -736,6 +846,7 @@ fun ComponentNodeCard(
         localYDp = localY,
         scale = scale,
         interactive = pinsInteractive,
+        isTerminalStrip = isTerminalStrip,
         signalKind = pState?.signalKind ?: SignalKind.NONE,
         isHovered = isHovered,
         isTapSelected = isTapSelected,
@@ -780,9 +891,11 @@ fun ComponentNodeCard(
                 val curH = latestHDp
                 val curPtrX = (curW - handleSizeDp) + change.position.x / density.density
                 val curPtrY = (curH - handleSizeDp) + change.position.y / density.density
+                val baseW = (component.scaledWidthDp() / component.effectiveScale()).coerceAtLeast(1f)
+                val baseH = (component.scaledHeightDp() / component.effectiveScale()).coerceAtLeast(1f)
                 val targetW = curPtrX + grabOffX
                 val targetH = curPtrY + grabOffY
-                val newScale = (((targetW / component.type.widthDp) + (targetH / component.type.heightDp)) * 0.5f)
+                val newScale = (((targetW / baseW) + (targetH / baseH)) * 0.5f)
                   .coerceIn(0.6f, 2.0f)
                 latestOnResizeScale(newScale)
               }
@@ -817,6 +930,7 @@ private fun PinTerminalHandle(
   localYDp: Float,
   scale: Float,
   interactive: Boolean,
+  isTerminalStrip: Boolean = false,
   signalKind: SignalKind,
   isHovered: Boolean,
   isTapSelected: Boolean,
@@ -887,22 +1001,39 @@ private fun PinTerminalHandle(
   }
 
   val labelOffsetX = when (pin.side) {
-    PinSide.LEFT -> localXDp + 10f * pinScale
-    PinSide.RIGHT -> localXDp - 32f * pinScale
-    PinSide.TOP, PinSide.BOTTOM -> localXDp - 12f * pinScale
+    PinSide.LEFT -> if (isTerminalStrip) localXDp - 19f * pinScale else localXDp + 10f * pinScale
+    PinSide.RIGHT -> if (isTerminalStrip) localXDp + 8f * pinScale else localXDp - 32f * pinScale
+    PinSide.TOP, PinSide.BOTTOM -> localXDp - 13f * pinScale
   }
   val labelOffsetY = when (pin.side) {
-    PinSide.TOP -> localYDp + 8f * pinScale
-    PinSide.BOTTOM -> localYDp - 18f * pinScale
+    PinSide.TOP -> if (isTerminalStrip) localYDp - 16f * pinScale else localYDp + 8f * pinScale
+    PinSide.BOTTOM -> if (isTerminalStrip) localYDp + 7f * pinScale else localYDp - 18f * pinScale
     PinSide.LEFT, PinSide.RIGHT -> localYDp - 6f * pinScale
   }
-  Text(
-    text = pin.label,
-    style = MaterialTheme.typography.labelSmall.copy(fontSize = (8f * pinScale).sp),
-    color = TextSecondary.copy(alpha = 0.85f),
-    modifier = Modifier.offset(x = labelOffsetX.dp, y = labelOffsetY.dp),
-    maxLines = 1,
-  )
+  if (pin.side == PinSide.TOP || pin.side == PinSide.BOTTOM) {
+    Box(
+      modifier = Modifier
+        .offset(x = labelOffsetX.dp, y = labelOffsetY.dp)
+        .width((26f * pinScale).dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      Text(
+        text = pin.label,
+        style = MaterialTheme.typography.labelSmall.copy(fontSize = (8f * pinScale).sp),
+        color = TextSecondary.copy(alpha = 0.85f),
+        textAlign = TextAlign.Center,
+        maxLines = 1,
+      )
+    }
+  } else {
+    Text(
+      text = pin.label,
+      style = MaterialTheme.typography.labelSmall.copy(fontSize = (8f * pinScale).sp),
+      color = TextSecondary.copy(alpha = 0.85f),
+      modifier = Modifier.offset(x = labelOffsetX.dp, y = labelOffsetY.dp),
+      maxLines = 1,
+    )
+  }
 }
 
 private fun isInteractiveSwitch(type: ComponentType): Boolean = type in setOf(

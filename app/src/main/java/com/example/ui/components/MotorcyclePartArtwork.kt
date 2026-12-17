@@ -12,6 +12,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import com.example.model.BeamSwitchState
 import com.example.model.ComponentType
 import com.example.model.LightTechnology
@@ -68,6 +69,8 @@ fun DrawScope.drawMotorcyclePartArtwork(
   val energized = runtimeState?.isEnergized == true
   val faulted = runtimeState?.isFaulted == true
 
+  val verticalRot = component?.rotatedVertical == true && type != ComponentType.TERMINAL_BLOCK
+  rotate(degrees = if (verticalRot) 90f else 0f, pivot = Offset(cx, cy)) {
   when (type) {
     ComponentType.BATTERY_12V -> {
       val bw = r * 1.95f
@@ -247,6 +250,8 @@ fun DrawScope.drawMotorcyclePartArtwork(
       val bh = r * 1.25f
       val left = cx - bw / 2f
       val top = cy - bh / 2f
+      val pinCount = component?.regulatorType?.pinCount ?: 4
+      val isFullWave = component?.regulatorType?.isFullWave == true
       // Aluminum cast baseplate + cooling fins
       drawRoundRect(
         color = Color(0xFF1E293B),
@@ -257,7 +262,7 @@ fun DrawScope.drawMotorcyclePartArtwork(
       for (i in -3..3) {
         val fx = cx + i * (bw * 0.12f)
         drawLine(
-          color = Color(0xFF94A3B8),
+          color = if (isFullWave) Color(0xFFCBD5E1) else Color(0xFF94A3B8),
           start = Offset(fx, top + 2f),
           end = Offset(fx, top + bh - 2f),
           strokeWidth = 2.2f,
@@ -271,13 +276,28 @@ fun DrawScope.drawMotorcyclePartArtwork(
         cornerRadius = CornerRadius(5f, 5f),
         style = Stroke(2f),
       )
-      // Pigtail plug socket center notch
+      // Pigtail plug socket center notch with 4-pin or 5-pin brass terminals
+      val plugW = if (pinCount == 5) bw * 0.64f else bw * 0.54f
+      val plugH = bh * 0.36f
+      val plugLeft = cx - plugW / 2f
+      val plugTop = cy - plugH / 2f
       drawRoundRect(
         color = Color(0xFF0F172A),
-        topLeft = Offset(cx - bw * 0.28f, cy - bh * 0.18f),
-        size = Size(bw * 0.56f, bh * 0.36f),
+        topLeft = Offset(plugLeft, plugTop),
+        size = Size(plugW, plugH),
         cornerRadius = CornerRadius(3f, 3f),
       )
+      for (p in 0 until pinCount) {
+        val frac = (p + 1f) / (pinCount + 1f)
+        val px = plugLeft + plugW * frac
+        drawLine(
+          color = SparkAmberGlow,
+          start = Offset(px, plugTop + plugH * 0.25f),
+          end = Offset(px, plugTop + plugH * 0.75f),
+          strokeWidth = 2f,
+          cap = StrokeCap.Round,
+        )
+      }
     }
 
     ComponentType.CDI_UNIT -> {
@@ -1046,6 +1066,214 @@ fun DrawScope.drawMotorcyclePartArtwork(
       drawCircle(if (energized) SparkAmber else VoltCyan, radius = 4.2f, center = Offset(cx, cy))
     }
 
+    ComponentType.TERMINAL_BLOCK -> {
+      val count = component?.effectiveTerminalCount() ?: 4
+      val isVertical = component?.rotatedVertical == true && !isPreview
+      val housingBg = Color(0xFF0B0F17)
+      val housingEdge = if (faulted) FaultCrimson else if (energized) SparkAmber else Color(0xFF334155)
+      val busTint = if (energized) SparkAmberGlow.copy(alpha = 0.72f) else Color(0xFF64748B)
+      val saddleCol = Color(0xFF94A3B8)
+      val screwRimCol = Color(0xFFE2E8F0)
+      val screwCoreCol = Color(0xFF94A3B8)
+      val slotCol = Color(0xFF0F172A)
+
+      if (!isVertical) {
+        val bw = if (isPreview) r * 2.35f else size.width * 0.96f
+        val bh = if (isPreview) r * 0.88f else (size.height * 0.86f).coerceAtLeast(18f)
+        val left = cx - bw / 2f
+        val top = cy - bh / 2f
+        val earW = (bw * 0.075f).coerceIn(7f, 14f)
+        val earH = bh * 0.72f
+        val earTop = cy - earH / 2f
+
+        // Left & right mounting ears with screw holes
+        drawRoundRect(
+          color = Color(0xFF151C28),
+          topLeft = Offset(left, earTop),
+          size = Size(earW + 3f, earH),
+          cornerRadius = CornerRadius(3f, 3f),
+        )
+        drawRoundRect(
+          color = Color(0xFF151C28),
+          topLeft = Offset(left + bw - earW - 3f, earTop),
+          size = Size(earW + 3f, earH),
+          cornerRadius = CornerRadius(3f, 3f),
+        )
+        val holeR = (earW * 0.28f).coerceIn(2f, 3.6f)
+        val leftHole = Offset(left + earW * 0.48f, cy)
+        val rightHole = Offset(left + bw - earW * 0.48f, cy)
+        drawCircle(color = Color(0xFF020617), radius = holeR, center = leftHole)
+        drawCircle(color = Color(0xFF475569), radius = holeR, center = leftHole, style = Stroke(1f))
+        drawCircle(color = Color(0xFF020617), radius = holeR, center = rightHole)
+        drawCircle(color = Color(0xFF475569), radius = holeR, center = rightHole, style = Stroke(1f))
+
+        // Main phenolic barrier strip housing
+        val innerLeft = left + earW
+        val innerW = (bw - earW * 2f).coerceAtLeast(16f)
+        drawRoundRect(
+          color = housingBg,
+          topLeft = Offset(innerLeft, top),
+          size = Size(innerW, bh),
+          cornerRadius = CornerRadius(3.5f, 3.5f),
+        )
+        val saddleFill = if (energized) SparkAmberGlow.copy(alpha = 0.34f) else saddleCol.copy(alpha = 0.48f)
+        val cellW = innerW / count.toFloat()
+        val screwR = kotlin.math.min(cellW * 0.28f, bh * 0.19f).coerceIn(2.2f, 5.2f)
+        val rowDy = bh * 0.23f
+
+        for (i in 0 until count) {
+          val bayLeft = innerLeft + i * cellW
+          val tx = bayLeft + cellW * 0.5f
+
+          // Metallic saddle bridge connecting dual-row screws (Upper <-> Lower per channel)
+          val saddleW = (screwR * 1.95f).coerceAtMost(cellW * 0.70f)
+          drawRoundRect(
+            color = saddleFill,
+            topLeft = Offset(tx - saddleW / 2f, cy - rowDy - screwR * 0.85f),
+            size = Size(saddleW, (rowDy + screwR * 0.85f) * 2f),
+            cornerRadius = CornerRadius(1.5f, 1.5f),
+          )
+
+          // Top & bottom Phillips terminal screws
+          for (sy in floatArrayOf(cy - rowDy, cy + rowDy)) {
+            drawCircle(color = screwCoreCol, radius = screwR, center = Offset(tx, sy))
+            drawCircle(color = screwRimCol, radius = screwR, center = Offset(tx, sy), style = Stroke(1.1f))
+            val cr = screwR * 0.56f
+            drawLine(slotCol, Offset(tx - cr, sy), Offset(tx + cr, sy), strokeWidth = 1.2f, cap = StrokeCap.Round)
+            drawLine(slotCol, Offset(tx, sy - cr), Offset(tx, sy + cr), strokeWidth = 1.2f, cap = StrokeCap.Round)
+          }
+
+          // Raised black insulating barrier divider between bays
+          if (i < count - 1) {
+            val divX = bayLeft + cellW
+            drawLine(
+              color = Color(0xFF273244),
+              start = Offset(divX, top + 1.5f),
+              end = Offset(divX, top + bh - 1.5f),
+              strokeWidth = 2.2f,
+            )
+          }
+        }
+
+        // Translucent protective clear cover sheen + outer outline
+        drawRoundRect(
+          color = Color.White.copy(alpha = 0.07f),
+          topLeft = Offset(innerLeft + 1f, top + 1f),
+          size = Size(innerW - 2f, bh - 2f),
+          cornerRadius = CornerRadius(3f, 3f),
+        )
+        drawLine(
+          color = Color.White.copy(alpha = 0.24f),
+          start = Offset(innerLeft + 4f, top + 2.5f),
+          end = Offset(innerLeft + innerW - 4f, top + 2.5f),
+          strokeWidth = 1.1f,
+          cap = StrokeCap.Round,
+        )
+        drawRoundRect(
+          color = housingEdge,
+          topLeft = Offset(innerLeft, top),
+          size = Size(innerW, bh),
+          cornerRadius = CornerRadius(3.5f, 3.5f),
+          style = Stroke(1.6f),
+        )
+      } else {
+        val bw = (size.width * 0.86f).coerceAtLeast(18f)
+        val bh = size.height * 0.96f
+        val left = cx - bw / 2f
+        val top = cy - bh / 2f
+        val earH = (bh * 0.075f).coerceIn(7f, 14f)
+        val earW = bw * 0.72f
+        val earLeft = cx - earW / 2f
+
+        // Top & bottom mounting ears with screw holes
+        drawRoundRect(
+          color = Color(0xFF151C28),
+          topLeft = Offset(earLeft, top),
+          size = Size(earW, earH + 3f),
+          cornerRadius = CornerRadius(3f, 3f),
+        )
+        drawRoundRect(
+          color = Color(0xFF151C28),
+          topLeft = Offset(earLeft, top + bh - earH - 3f),
+          size = Size(earW, earH + 3f),
+          cornerRadius = CornerRadius(3f, 3f),
+        )
+        val holeR = (earH * 0.28f).coerceIn(2f, 3.6f)
+        val topHole = Offset(cx, top + earH * 0.48f)
+        val botHole = Offset(cx, top + bh - earH * 0.48f)
+        drawCircle(color = Color(0xFF020617), radius = holeR, center = topHole)
+        drawCircle(color = Color(0xFF475569), radius = holeR, center = topHole, style = Stroke(1f))
+        drawCircle(color = Color(0xFF020617), radius = holeR, center = botHole)
+        drawCircle(color = Color(0xFF475569), radius = holeR, center = botHole, style = Stroke(1f))
+
+        // Main phenolic barrier strip housing
+        val innerTop = top + earH
+        val innerH = (bh - earH * 2f).coerceAtLeast(16f)
+        drawRoundRect(
+          color = housingBg,
+          topLeft = Offset(left, innerTop),
+          size = Size(bw, innerH),
+          cornerRadius = CornerRadius(3.5f, 3.5f),
+        )
+        val saddleFill = if (energized) SparkAmberGlow.copy(alpha = 0.34f) else saddleCol.copy(alpha = 0.48f)
+        val cellH = innerH / count.toFloat()
+        val screwR = kotlin.math.min(cellH * 0.28f, bw * 0.19f).coerceIn(2.2f, 5.2f)
+        val colDx = bw * 0.23f
+
+        for (i in 0 until count) {
+          val bayTop = innerTop + i * cellH
+          val ty = bayTop + cellH * 0.5f
+
+          val saddleH = (screwR * 1.95f).coerceAtMost(cellH * 0.70f)
+          drawRoundRect(
+            color = saddleFill,
+            topLeft = Offset(cx - colDx - screwR * 0.85f, ty - saddleH / 2f),
+            size = Size((colDx + screwR * 0.85f) * 2f, saddleH),
+            cornerRadius = CornerRadius(1.5f, 1.5f),
+          )
+
+          for (sx in floatArrayOf(cx - colDx, cx + colDx)) {
+            drawCircle(color = screwCoreCol, radius = screwR, center = Offset(sx, ty))
+            drawCircle(color = screwRimCol, radius = screwR, center = Offset(sx, ty), style = Stroke(1.1f))
+            val cr = screwR * 0.56f
+            drawLine(slotCol, Offset(sx - cr, ty), Offset(sx + cr, ty), strokeWidth = 1.2f, cap = StrokeCap.Round)
+            drawLine(slotCol, Offset(sx, ty - cr), Offset(sx, ty + cr), strokeWidth = 1.2f, cap = StrokeCap.Round)
+          }
+
+          if (i < count - 1) {
+            val divY = bayTop + cellH
+            drawLine(
+              color = Color(0xFF273244),
+              start = Offset(left + 1.5f, divY),
+              end = Offset(left + bw - 1.5f, divY),
+              strokeWidth = 2.2f,
+            )
+          }
+        }
+
+        drawRoundRect(
+          color = Color.White.copy(alpha = 0.07f),
+          topLeft = Offset(left + 1f, innerTop + 1f),
+          size = Size(bw - 2f, innerH - 2f),
+          cornerRadius = CornerRadius(3f, 3f),
+        )
+        drawLine(
+          color = Color.White.copy(alpha = 0.24f),
+          start = Offset(left + 2.5f, innerTop + 4f),
+          end = Offset(left + 2.5f, innerTop + innerH - 4f),
+          strokeWidth = 1.1f,
+          cap = StrokeCap.Round,
+        )
+        drawRoundRect(
+          color = housingEdge,
+          topLeft = Offset(left, innerTop),
+          size = Size(bw, innerH),
+          cornerRadius = CornerRadius(3.5f, 3.5f),
+          style = Stroke(1.6f),
+        )
+      }
+    }
+
     ComponentType.NE555_DELAY_OFF,
     ComponentType.NE555_DELAY_ON,
     ComponentType.MONOSTABLE_TIMER -> {
@@ -1332,6 +1560,7 @@ fun DrawScope.drawMotorcyclePartArtwork(
         cap = StrokeCap.Round,
       )
     }
+  }
   }
 }
 

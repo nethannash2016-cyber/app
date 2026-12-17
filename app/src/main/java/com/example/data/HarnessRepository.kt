@@ -47,8 +47,11 @@ class HarnessRepository(private val dao: SavedHarnessDao) {
   }
 
   fun importHarnessFromJson(rawJson: String): Result<HarnessDocument> = runCatching {
-    val trimmed = rawJson.trim()
+    val trimmed = rawJson.removePrefix("\uFEFF").trim()
     require(trimmed.isNotEmpty()) { "JSON text is empty" }
+    require(trimmed.startsWith("{")) {
+      "Selected file is not a plain MotoWire JSON harness (got invalid header)"
+    }
     val parsed = harnessAdapter.fromJson(trimmed)
       ?: throw IllegalArgumentException("Could not parse harness document")
     require(parsed.components.isNotEmpty() || parsed.wires.isEmpty()) {

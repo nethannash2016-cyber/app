@@ -1486,14 +1486,13 @@ class CircuitSolverTest {
   @Test
   fun `resolveDocumentWirePolylines separates parallel wires sharing the same straight line`() {
     val j1 = PlacedComponent(id = "j1", type = ComponentType.JUNCTION_NODE, x = 100f, y = 100f)
-    val j2 = PlacedComponent(id = "j2", type = ComponentType.JUNCTION_NODE, x = 300f, y = 100f)
-    val j3 = PlacedComponent(id = "j3", type = ComponentType.JUNCTION_NODE, x = 500f, y = 100f)
-    val compMap = listOf(j1, j2, j3).associateBy { it.id }
+    val j2 = PlacedComponent(id = "j2", type = ComponentType.JUNCTION_NODE, x = 500f, y = 100f)
+    val compMap = listOf(j1, j2).associateBy { it.id }
 
-    // Three horizontal wires all aligned along the exact same y coordinate (j1.C -> j3.A, j1.C -> j2.A, j1.C -> j3.A)
-    val w1 = WireConnection("w1", "j1", "C", "j3", "A")
+    // Three horizontal wires all aligned along the exact same y coordinate with no obstacle in between
+    val w1 = WireConnection("w1", "j1", "C", "j2", "A")
     val w2 = WireConnection("w2", "j1", "C", "j2", "A")
-    val w3 = WireConnection("w3", "j1", "C", "j3", "A")
+    val w3 = WireConnection("w3", "j1", "C", "j2", "A")
     val resolved = resolveDocumentWirePolylines(listOf(w1, w2, w3), compMap)
 
     val pts1 = resolved.getValue("w1")
@@ -1545,5 +1544,239 @@ class CircuitSolverTest {
     assertTrue("midX 0 vs 1 must be separated", kotlin.math.abs(midXs[0] - midXs[1]) >= 8f)
     assertTrue("midX 0 vs 2 must be separated", kotlin.math.abs(midXs[0] - midXs[2]) >= 8f)
     assertTrue("midX 1 vs 2 must be separated", kotlin.math.abs(midXs[1] - midXs[2]) >= 8f)
+  }
+
+  @Test
+  fun `4-pin and 5-pin half-wave and full-wave regulators expose exact pins, regulation, and wire pruning`() {
+    val reg4Half = PlacedComponent("r1", ComponentType.REGULATOR_RECTIFIER, x = 0f, y = 0f, regulatorType = RegulatorType.HALF_WAVE_AC)
+    val reg4Full = PlacedComponent("r2", ComponentType.REGULATOR_RECTIFIER, x = 0f, y = 0f, regulatorType = RegulatorType.FULL_WAVE_SHUNT)
+    val reg5Half = PlacedComponent("r3", ComponentType.REGULATOR_RECTIFIER, x = 200f, y = 0f, regulatorType = RegulatorType.HALF_WAVE_5PIN)
+    val reg5Full = PlacedComponent("r4", ComponentType.REGULATOR_RECTIFIER, x = 200f, y = 0f, regulatorType = RegulatorType.FULL_WAVE_5PIN)
+
+    val pins4H = ComponentPinCatalog.pinsFor(reg4Half)
+    val pins4F = ComponentPinCatalog.pinsFor(reg4Full)
+    val pins5H = ComponentPinCatalog.pinsFor(reg5Half)
+    val pins5F = ComponentPinCatalog.pinsFor(reg5Full)
+
+    assertEquals(4, pins4H.size)
+    assertEquals(4, pins4F.size)
+    assertEquals(5, pins5H.size)
+    assertEquals(5, pins5F.size)
+    assertTrue(pins4H.none { it.id == "IGN_SENSE" })
+    assertTrue(pins4F.none { it.id == "IGN_SENSE" })
+    assertTrue(pins5H.any { it.id == "IGN_SENSE" && it.label == "SNS+" })
+    assertTrue(pins5F.any { it.id == "IGN_SENSE" && it.label == "SNS+" })
+
+    // 5-Pin Full-Wave with IGN_SENSE wired to Key ACC charges cleanly at <= 14.45V without open-sense warning
+    val statorFw = PlacedComponent("st", ComponentType.STATOR_COIL, x = 0f, y = 0f, statorType = StatorType.FOUR_WIRE_FULL_WAVE)
+    val batt = PlacedComponent("bat", ComponentType.BATTERY_12V, x = 400f, y = 0f)
+    val key = PlacedComponent("key", ComponentType.IGNITION_SWITCH, x = 400f, y = 160f, keyState = IgnitionKeyState.ON)
+    val gnd = PlacedComponent("gnd", ComponentType.GROUND_BUS, x = 200f, y = 300f)
+
+    val wired5Fw = listOf(
+      WireConnection("w1", "st", "AC_OUT", "r4", "AC_IN", WireColor.YELLOW),
+      WireConnection("w2", "st", "AC_2", "r4", "SENSE", WireColor.PINK),
+      WireConnection("w3", "r4", "DC_OUT", "bat", "POS", WireColor.RED),
+      WireConnection("w4", "r4", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w5", "bat", "NEG", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w6", "bat", "POS", "key", "BAT", WireColor.RED),
+      WireConnection("w7", "key", "ACC", "r4", "IGN_SENSE", WireColor.BLACK),
+    )
+    val snap5FwSensed = MotorcycleCircuitSolver.solve(
+      listOf(statorFw, reg5Full, batt, key, gnd),
+      wired5Fw,
+      engineRpm = 3500f,
+      isCranking = false,
+      simTimeSec = 0.1f,
+    )
+    assertTrue("5-pin full-wave must charge strongly", snap5FwSensed.chargingAmps > 2.0f)
+    assertTrue("Sensed 5-pin full-wave clamps <= 14.45V", snap5FwSensed.batteryVoltage <= 14.45f)
+    assertTrue(snap5FwSensed.diagnostics.none { it.title == "5-Pin IGN_SENSE Open" })
+
+    // 5-Pin Half-Wave with IGN_SENSE unwired warns and floats higher, while still charging less than 5-pin Full-Wave
+    val statorHw = PlacedComponent("st", ComponentType.STATOR_COIL, x = 0f, y = 0f, statorType = StatorType.FIVE_WIRE_HALF_WAVE)
+    val wired5HwOpen = listOf(
+      WireConnection("w1", "st", "AC_OUT", "r3", "AC_IN", WireColor.YELLOW),
+      WireConnection("w2", "st", "CHARGE", "r3", "SENSE", WireColor.WHITE),
+      WireConnection("w3", "st", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w4", "r3", "DC_OUT", "bat", "POS", WireColor.RED),
+      WireConnection("w5", "r3", "GND", "gnd", "GND", WireColor.GREEN),
+      WireConnection("w6", "bat", "NEG", "gnd", "GND", WireColor.GREEN),
+    )
+    val snap5HwOpen = MotorcycleCircuitSolver.solve(
+      listOf(statorHw, reg5Half, batt, gnd),
+      wired5HwOpen,
+      engineRpm = 3500f,
+      isCranking = false,
+      simTimeSec = 0.1f,
+    )
+    assertTrue(snap5HwOpen.diagnostics.any { it.title == "5-Pin IGN_SENSE Open" })
+    assertTrue("Open sense 5-pin half-wave floats above 14.4V", snap5HwOpen.batteryVoltage > 14.4f)
+    assertTrue(
+      "5-pin full-wave (${snap5FwSensed.chargingAmps}A) must charge faster than 5-pin half-wave (${snap5HwOpen.chargingAmps}A)",
+      snap5FwSensed.chargingAmps > snap5HwOpen.chargingAmps,
+    )
+
+    // 5-Pin IGN_SENSE shorted to GND flags FAULT
+    val snapSenseShort = MotorcycleCircuitSolver.solve(
+      listOf(statorFw, reg5Full, batt, gnd),
+      wired5Fw.filterNot { it.id == "w6" || it.id == "w7" } +
+        WireConnection("wShort", "r4", "IGN_SENSE", "gnd", "GND", WireColor.BLACK),
+      engineRpm = 2000f,
+      isCranking = false,
+      simTimeSec = 0.1f,
+    )
+    assertTrue(snapSenseShort.diagnostics.any { it.title == "5-Pin Reg Sense Shorted" })
+
+    // Switching from 5-Pin to 4-Pin prunes IGN_SENSE wires cleanly
+    val repo = createFakeRepo()
+    val vm = MotoWireViewModel(repo)
+    vm.addComponent(ComponentType.REGULATOR_RECTIFIER, 100f, 100f)
+    vm.addComponent(ComponentType.BATTERY_12V, 320f, 100f)
+    val regComp = vm.activeDocument.value.components.first { it.type == ComponentType.REGULATOR_RECTIFIER }
+    val batComp = vm.activeDocument.value.components.first { it.type == ComponentType.BATTERY_12V }
+    vm.setRegulatorType(regComp.id, RegulatorType.FULL_WAVE_5PIN)
+    vm.addWire(regComp.id, "DC_OUT", batComp.id, "POS")
+    vm.addWire(regComp.id, "IGN_SENSE", batComp.id, "POS")
+    assertEquals(2, vm.activeDocument.value.wires.size)
+
+    vm.setRegulatorType(regComp.id, RegulatorType.FULL_WAVE_SHUNT)
+    assertEquals(1, vm.activeDocument.value.wires.size)
+    assertTrue(vm.activeDocument.value.wires.none { it.fromPinId == "IGN_SENSE" || it.toPinId == "IGN_SENSE" })
+  }
+
+  @Test
+  fun `chassis ground has single output, terminal block scales 1 to 10, parts rotate H-V, and wires avoid parts`() {
+    // 1. Chassis Ground has only 1 output pin ("GND")
+    val gndPins = ComponentPinCatalog.pinsFor(ComponentType.GROUND_BUS)
+    assertEquals(1, gndPins.size)
+    assertEquals("GND", gndPins.first().id)
+
+    // 2. Custom Terminal Block supports 1 to 10 terminals, bridges power, and prunes orphaned wires
+    val repo = createFakeRepo()
+    val vm = MotoWireViewModel(repo)
+    vm.addComponent(ComponentType.BATTERY_12V, 60f, 100f)
+    vm.addComponent(ComponentType.TERMINAL_BLOCK, 260f, 100f)
+    vm.addComponent(ComponentType.HORN, 620f, 100f)
+    vm.addComponent(ComponentType.GROUND_BUS, 260f, 260f)
+
+    val bat = vm.activeDocument.value.components.first { it.type == ComponentType.BATTERY_12V }
+    val term = vm.activeDocument.value.components.first { it.type == ComponentType.TERMINAL_BLOCK }
+    val horn = vm.activeDocument.value.components.first { it.type == ComponentType.HORN }
+    val gnd = vm.activeDocument.value.components.first { it.type == ComponentType.GROUND_BUS }
+
+    vm.setTerminalCount(term.id, 1)
+    assertEquals(2, ComponentPinCatalog.pinsFor(vm.activeDocument.value.components.first { it.id == term.id }).size)
+
+    vm.setTerminalCount(term.id, 10)
+    val term10 = vm.activeDocument.value.components.first { it.id == term.id }
+    val pins10 = ComponentPinCatalog.pinsFor(term10)
+    assertEquals(20, pins10.size)
+    assertEquals("T1_TOP", pins10.first().id)
+    assertEquals("T10_BOT", pins10.last().id)
+
+    // Channel 1 passes +12V from Upper (T1_TOP) to Lower (T1_BOT) to Horn; Channel 2 isolates GND via T2_TOP <-> T2_BOT without shorting +12V!
+    vm.addWire(bat.id, "POS", term.id, "T1_TOP")
+    vm.addWire(term.id, "T1_BOT", horn.id, "IN")
+    vm.addWire(horn.id, "GND", term.id, "T2_TOP")
+    vm.addWire(term.id, "T2_BOT", gnd.id, "GND")
+    vm.addWire(bat.id, "NEG", gnd.id, "GND")
+    vm.addWire(bat.id, "POS", term.id, "T10_TOP")
+    vm.addWire(term.id, "T10_BOT", horn.id, "IN")
+
+    val termSnap = MotorcycleCircuitSolver.solve(
+      vm.activeDocument.value.components,
+      vm.activeDocument.value.wires,
+      engineRpm = 0f,
+      isCranking = false,
+      simTimeSec = 0.1f,
+    )
+    assertTrue("Dual-contact slot 1 (upper->lower) and slot 2 (GND upper->lower) must power horn without shorting", termSnap.componentStates[horn.id]?.isEnergized == true)
+    assertTrue(termSnap.diagnostics.none { it.severity == com.example.sim.DiagnosticSeverity.FAULT })
+
+    // Lower terminal count to 4 -> wires on T10_TOP and T10_BOT are pruned cleanly
+    vm.setTerminalCount(term.id, 4)
+    assertTrue(vm.activeDocument.value.wires.none { it.fromPinId.startsWith("T10") || it.toPinId.startsWith("T10") })
+
+    // 3. Horizontal <-> Vertical rotation swaps dimensions and rotates pins 90° + custom marking + roundtrips JSON
+    val horizTerm = vm.activeDocument.value.components.first { it.id == term.id }
+    assertEquals("", horizTerm.customMarking)
+    val origW = horizTerm.scaledWidthDp()
+    val origH = horizTerm.scaledHeightDp()
+    assertTrue("Terminal block must stay slim (<= 50dp)", origH <= 50f)
+    vm.setComponentRotatedVertical(term.id, true)
+    vm.setComponentCustomMarking(term.id, "ACC BUS")
+    val vertTerm = vm.activeDocument.value.components.first { it.id == term.id }
+    assertEquals(origH, vertTerm.scaledWidthDp(), 0.01f)
+    assertEquals(origW, vertTerm.scaledHeightDp(), 0.01f)
+    assertEquals(com.example.model.PinSide.RIGHT, ComponentPinCatalog.pinSide(vertTerm, "T1_TOP"))
+    assertEquals(com.example.model.PinSide.LEFT, ComponentPinCatalog.pinSide(vertTerm, "T1_BOT"))
+    assertEquals("ACC BUS", vertTerm.customMarking)
+
+    val json = repo.exportHarnessToJson(vm.activeDocument.value)
+    val imported = repo.importHarnessFromJson(json).getOrThrow()
+    val importedTerm = imported.components.first { it.id == term.id }
+    assertTrue(importedTerm.rotatedVertical)
+    assertEquals(4, importedTerm.effectiveTerminalCount())
+    assertEquals("ACC BUS", importedTerm.customMarking)
+
+    vm.setComponentCustomMarking(term.id, "")
+    val clearedTerm = vm.activeDocument.value.components.first { it.id == term.id }
+    assertEquals("", clearedTerm.customMarking)
+    assertEquals(ComponentType.TERMINAL_BLOCK.displayName, clearedTerm.label)
+
+    // 4. Wires prevent going under parts (blocking component between source and destination)
+    val cSrc = PlacedComponent("src", ComponentType.BATTERY_12V, x = 0f, y = 100f)
+    val cBlock = PlacedComponent("blk", ComponentType.MAIN_FUSE, x = 220f, y = 95f)
+    val cDst = PlacedComponent("dst", ComponentType.HORN, x = 440f, y = 100f)
+    val blockedWire = WireConnection("wb", "src", "POS", "dst", "IN")
+    val backWire = WireConnection("wback", "dst", "IN", "src", "POS")
+    val compMap = listOf(cSrc, cBlock, cDst).associateBy { it.id }
+    val routed = resolveDocumentWirePolylines(listOf(blockedWire), compMap).getValue("wb")
+
+    fun segmentCutsInterior(a: WirePoint, b: WirePoint, c: PlacedComponent): Boolean {
+      val pad = 1.0f
+      val left = c.x + pad
+      val right = c.x + c.scaledWidthDp() - pad
+      val top = c.y + pad
+      val bottom = c.y + c.scaledHeightDp() - pad
+      val isH = kotlin.math.abs(a.y - b.y) <= 0.5f
+      return if (isH) {
+        val y = (a.y + b.y) * 0.5f
+        val minX = kotlin.math.min(a.x, b.x)
+        val maxX = kotlin.math.max(a.x, b.x)
+        y in top..bottom && maxX > left && minX < right
+      } else {
+        val x = (a.x + b.x) * 0.5f
+        val minY = kotlin.math.min(a.y, b.y)
+        val maxY = kotlin.math.max(a.y, b.y)
+        x in left..right && maxY > top && minY < bottom
+      }
+    }
+
+    assertTrue("Detoured wire should bend around blocking fuse", routed.size >= 6)
+    for (i in 0 until routed.size - 1) {
+      for (comp in listOf(cSrc, cBlock, cDst)) {
+        assertTrue(
+          "Segment $i (${routed[i]} -> ${routed[i + 1]}) must not cut under ${comp.id}",
+          !segmentCutsInterior(routed[i], routed[i + 1], comp),
+        )
+      }
+    }
+
+    // Reverse facing wire (pin on left edge going right behind own body) must also clear parts
+    val backLeft = PlacedComponent("hl", ComponentType.HEADLIGHT, x = 0f, y = 100f)
+    val backRight = PlacedComponent("bat2", ComponentType.BATTERY_12V, x = 300f, y = 100f)
+    val revWire = WireConnection("wrev", "hl", "LO", "bat2", "POS")
+    val revRouted = resolveDocumentWirePolylines(listOf(revWire), listOf(backLeft, backRight).associateBy { it.id }).getValue("wrev")
+    for (i in 0 until revRouted.size - 1) {
+      for (comp in listOf(backLeft, backRight)) {
+        assertTrue(
+          "Reverse wire segment $i (${revRouted[i]} -> ${revRouted[i + 1]}) must not cut under ${comp.id}",
+          !segmentCutsInterior(revRouted[i], revRouted[i + 1], comp),
+        )
+      }
+    }
+    assertEquals(backWire.fromComponentId, "dst")
   }
 }

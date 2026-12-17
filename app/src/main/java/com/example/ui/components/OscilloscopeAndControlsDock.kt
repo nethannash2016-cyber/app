@@ -153,6 +153,8 @@ fun OscilloscopeAndControlsDock(
   onSetMultimeterMode: (String, MultimeterMode) -> Unit,
   onRenameComponent: (String, String) -> Unit,
   onSetComponentScale: (String, Float, Boolean) -> Unit,
+  onSetComponentRotatedVertical: (String, Boolean) -> Unit = { _, _ -> },
+  onSetTerminalCount: (String, Int) -> Unit = { _, _ -> },
   onThrottleChange: (Float) -> Unit,
   onSetWireColor: (WireColor) -> Unit,
   onSetWireGauge: (WireGauge) -> Unit,
@@ -270,30 +272,32 @@ fun OscilloscopeAndControlsDock(
               ) {
                 Column(modifier = Modifier.weight(1f)) {
                   Text(
-                    text = selectedComp.label,
+                    text = selectedComp.customMarking.ifBlank { selectedComp.type.displayName },
                     style = MaterialTheme.typography.labelLarge,
-                    color = TextPrimary,
+                    color = if (selectedComp.customMarking.isNotBlank()) SparkAmberGlow else TextPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                   )
                   Text(
-                    text = cState?.statusText ?: "",
+                    text = if (selectedComp.customMarking.isNotBlank()) {
+                      listOfNotNull(selectedComp.type.displayName, cState?.statusText?.takeIf { it.isNotBlank() }).joinToString(" • ")
+                    } else {
+                      cState?.statusText ?: ""
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = VoltCyan,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                   )
                 }
-                IconButton(
+                ActionChipButton(
+                  icon = Icons.Rounded.Edit,
+                  label = if (selectedComp.customMarking.isNotBlank()) "Edit Mark" else "Mark",
+                  active = selectedComp.customMarking.isNotBlank(),
+                  accent = SparkAmber,
                   onClick = { showRenameDialog = true },
-                  modifier = Modifier.size(36.dp),
-                ) {
-                  Icon(
-                    imageVector = Icons.Rounded.Edit,
-                    contentDescription = "Rename component",
-                    tint = TextSecondary,
-                    modifier = Modifier.size(18.dp),
-                  )
-                }
+                  tag = "custom_marking_button",
+                )
                 if (selectedComp.type == ComponentType.PUSH_BUTTON) {
                   ActionChipButton(
                     icon = Icons.Rounded.RadioButtonChecked,
@@ -494,22 +498,40 @@ fun OscilloscopeAndControlsDock(
               }
             }
             ComponentType.REGULATOR_RECTIFIER -> {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+              Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
               ) {
-                Text("REG TYPE:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                RegulatorType.entries.forEach { regType ->
-                  SelectorOptionPill(
-                    label = regType.shortLabel,
-                    selected = selectedComp.regulatorType == regType,
-                    accent = GroundEmerald,
-                    onClick = { onSetRegulatorType(selectedComp.id, regType) },
-                  )
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text("REG TYPE:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                  RegulatorType.entries.forEach { regType ->
+                    SelectorOptionPill(
+                      label = regType.shortLabel,
+                      selected = selectedComp.regulatorType == regType,
+                      accent = GroundEmerald,
+                      onClick = { onSetRegulatorType(selectedComp.id, regType) },
+                    )
+                  }
                 }
+                val regHint = when (selectedComp.regulatorType) {
+                  RegulatorType.HALF_WAVE_AC -> "4-Pin Half-Wave: YEL (AC Light) + WHT (Charge) → RED (+13.8V) • GND"
+                  RegulatorType.FULL_WAVE_SHUNT -> "4-Pin Full-Wave: Floating AC1 + AC2 → RED (+14.3V) • GND"
+                  RegulatorType.HALF_WAVE_5PIN -> "5-Pin Half-Wave: YEL + WHT → RED (+14.1V) + BLK (SNS+ to Key ACC) • GND"
+                  RegulatorType.FULL_WAVE_5PIN -> "5-Pin Full-Wave: Floating AC1 + AC2 → RED (+14.4V) + BLK (SNS+ to Key ACC) • GND"
+                  RegulatorType.MOSFET_SERIES -> "MOSFET Series 4-Pin Full-Wave: AC1 + AC2 → RED (+14.4V low heat) • GND"
+                  RegulatorType.AC_ONLY_LIMITER -> "AC Limiter 4-Pin: Caps AC headlight rail to ~12.8V (no DC battery charge)"
+                }
+                Text(
+                  text = regHint,
+                  style = MaterialTheme.typography.labelSmall,
+                  color = TextSecondary,
+                )
               }
             }
             ComponentType.FLASHER_RELAY -> {
@@ -740,10 +762,60 @@ fun OscilloscopeAndControlsDock(
                 }
               }
             }
+            ComponentType.TERMINAL_BLOCK -> {
+              Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text("TERMINALS:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                  (1..10).forEach { count ->
+                    SelectorOptionPill(
+                      label = "$count",
+                      selected = selectedComp.effectiveTerminalCount() == count,
+                      accent = SparkAmber,
+                      onClick = { onSetTerminalCount(selectedComp.id, count) },
+                    )
+                  }
+                }
+                Text(
+                  text = "Dual-contact strip (${selectedComp.effectiveTerminalCount()}×2): Upper & Lower contacts bridged per slot 1..${selectedComp.effectiveTerminalCount()}.",
+                  style = MaterialTheme.typography.labelSmall,
+                  color = TextSecondary,
+                )
+              }
+            }
             else -> Unit
           }
 
           if (selectedComp != null) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Text("ORIENT:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+              SelectorOptionPill(
+                label = "Horizontal",
+                selected = !selectedComp.rotatedVertical,
+                accent = VoltCyan,
+                onClick = { onSetComponentRotatedVertical(selectedComp.id, false) },
+              )
+              SelectorOptionPill(
+                label = "Vertical",
+                selected = selectedComp.rotatedVertical,
+                accent = VoltCyan,
+                onClick = { onSetComponentRotatedVertical(selectedComp.id, true) },
+              )
+            }
             val scale = selectedComp.effectiveScale()
             var sliderUndoCaptured by remember(selectedComp.id) { mutableStateOf(false) }
             Row(
@@ -1256,18 +1328,21 @@ fun OscilloscopeAndControlsDock(
   }
 
   if (showRenameDialog && selectedComp != null) {
-    var editedName by remember(selectedComp.id) { mutableStateOf(selectedComp.label) }
+    var editedName by remember(selectedComp.id, showRenameDialog) { mutableStateOf(selectedComp.customMarking) }
     AlertDialog(
       onDismissRequest = { showRenameDialog = false },
       containerColor = BlueprintSurfaceElevated,
-      title = { Text("Rename Component", color = TextPrimary) },
+      title = { Text("Custom Marking / Name", color = TextPrimary) },
       text = {
         OutlinedTextField(
           value = editedName,
           onValueChange = { editedName = it },
-          label = { Text("Label") },
+          label = { Text("Canvas Marking") },
+          placeholder = { Text("Optional marking (blank = hidden)") },
           singleLine = true,
-          modifier = Modifier.fillMaxWidth(),
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("custom_marking_input"),
         )
       },
       confirmButton = {
@@ -1278,12 +1353,24 @@ fun OscilloscopeAndControlsDock(
           },
           colors = ButtonDefaults.buttonColors(containerColor = SparkAmber),
         ) {
-          Text("Rename")
+          Text("Save")
         }
       },
       dismissButton = {
-        TextButton(onClick = { showRenameDialog = false }) {
-          Text("Cancel", color = TextSecondary)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+          if (selectedComp.customMarking.isNotBlank() || editedName.isNotEmpty()) {
+            TextButton(
+              onClick = {
+                onRenameComponent(selectedComp.id, "")
+                showRenameDialog = false
+              },
+            ) {
+              Text("Clear", color = FaultCrimson)
+            }
+          }
+          TextButton(onClick = { showRenameDialog = false }) {
+            Text("Cancel", color = TextSecondary)
+          }
         }
       },
     )

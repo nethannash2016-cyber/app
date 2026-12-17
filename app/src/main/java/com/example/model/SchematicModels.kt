@@ -57,6 +57,7 @@ enum class ComponentType(
 
   GROUND_BUS("Chassis Ground", "GND 0V", ComponentCategory.WIRING_BUS, 112f, 76f),
   JUNCTION_NODE("4-Way Splice Bus", "SPLICE", ComponentCategory.WIRING_BUS, 118f, 90f),
+  TERMINAL_BLOCK("Terminal Block (1–10)", "TERM 1-10", ComponentCategory.WIRING_BUS, 124f, 48f),
 
   VOLTMETER("Digital Voltmeter", "VOLTMETER", ComponentCategory.METERS_TEST, 154f, 108f),
   VOLT_AMMETER("Voltmeter + Ammeter", "V/A METER", ComponentCategory.METERS_TEST, 172f, 124f),
@@ -160,11 +161,18 @@ enum class StatorType(val label: String, val shortLabel: String) {
   FIVE_WIRE_FULL_WAVE("5-Wire Full-Wave (Floating+CDI)", "5W FULL"),
 }
 
-enum class RegulatorType(val label: String, val shortLabel: String) {
-  FULL_WAVE_SHUNT("Full-Wave Shunt", "FULL-WV"),
-  HALF_WAVE_AC("Half-Wave 4-Pin", "HALF-WV"),
-  MOSFET_SERIES("MOSFET Series", "MOSFET"),
-  AC_ONLY_LIMITER("AC Limiter (No DC)", "AC-LIM"),
+enum class RegulatorType(
+  val label: String,
+  val shortLabel: String,
+  val pinCount: Int = 4,
+  val isFullWave: Boolean = false,
+) {
+  HALF_WAVE_AC("4-Pin Half-Wave", "4P HALF", pinCount = 4, isFullWave = false),
+  FULL_WAVE_SHUNT("4-Pin Full-Wave", "4P FULL", pinCount = 4, isFullWave = true),
+  HALF_WAVE_5PIN("5-Pin Half-Wave", "5P HALF", pinCount = 5, isFullWave = false),
+  FULL_WAVE_5PIN("5-Pin Full-Wave", "5P FULL", pinCount = 5, isFullWave = true),
+  MOSFET_SERIES("MOSFET Series", "MOSFET", pinCount = 4, isFullWave = true),
+  AC_ONLY_LIMITER("AC Limiter (No DC)", "AC-LIM", pinCount = 4, isFullWave = false),
 }
 
 enum class LightTechnology(val label: String) {
@@ -263,12 +271,29 @@ data class PlacedComponent(
   val groupId: String? = null,
   val groupName: String? = null,
   val iconScale: Float = 1.0f,
+  val terminalCount: Int = 4,
+  val rotatedVertical: Boolean = false,
+  val customMarking: String = "",
 ) {
+  fun effectiveTerminalCount(): Int = terminalCount.coerceIn(1, 10)
+
   fun effectiveScale(): Float = iconScale.coerceIn(0.6f, 2.0f)
 
-  fun scaledWidthDp(): Float = type.widthDp * effectiveScale()
+  private fun baseWidthDp(): Float = if (type == ComponentType.TERMINAL_BLOCK) {
+    (48f + effectiveTerminalCount() * 19f).coerceAtLeast(76f)
+  } else {
+    type.widthDp
+  }
 
-  fun scaledHeightDp(): Float = type.heightDp * effectiveScale()
+  private fun baseHeightDp(): Float = if (type == ComponentType.TERMINAL_BLOCK) {
+    48f
+  } else {
+    type.heightDp
+  }
+
+  fun scaledWidthDp(): Float = (if (rotatedVertical) baseHeightDp() else baseWidthDp()) * effectiveScale()
+
+  fun scaledHeightDp(): Float = (if (rotatedVertical) baseWidthDp() else baseHeightDp()) * effectiveScale()
 
   fun effectiveWattage(): Int = customWattage ?: LightWattageCatalog.defaultWattage(type, lightTech)
 
@@ -477,6 +502,414 @@ private data class PlacedOrthoSegment(
   val maxAlong: Float,
 )
 
+private data class ComponentObstacleBox(
+  val id: String,
+  val left: Float,
+  val top: Float,
+  val right: Float,
+  val bottom: Float,
+)
+
+private fun buildObstacleBoxes(compMap: Map<String, PlacedComponent>): List<ComponentObstacleBox> =
+  compMap.values.map { c ->
+    ComponentObstacleBox(
+      id = c.id,
+      left = c.x,
+      top = c.y,
+      right = c.x + c.scaledWidthDp(),
+      bottom = c.y + c.scaledHeightDp(),
+    )
+  }
+
+private fun segmentHitsBox(
+  isHorizontal: Boolean,
+  perp: Float,
+  alongA: Float,
+  alongB: Float,
+  box: ComponentObstacleBox,
+  pad: Float = 1.5f,
+): Boolean {
+  val minA = kotlin.math.min(alongA, alongB)
+  val maxA = kotlin.math.max(alongA, alongB)
+  if (maxA - minA <= 0.5f) return false
+  return if (isHorizontal) {
+    perp > box.top + pad &&
+      perp < box.bottom - pad &&
+      maxA > box.left + pad &&
+      minA < box.right - pad
+  } else {
+    perp > box.left + pad &&
+      perp < box.right - pad &&
+      maxA > box.top + pad &&
+      minA < box.bottom - pad
+  }
+}
+
+private fun segmentHitsAnyBox(
+  isHorizontal: Boolean,
+  perp: Float,
+  alongA: Float,
+  alongB: Float,
+  obstacles: List<ComponentObstacleBox>,
+  pad: Float = 1.5f,
+): Boolean {
+  for (box in obstacles) {
+    if (segmentHitsBox(isHorizontal, perp, alongA, alongB, box, pad)) return true
+  }
+  return false
+}
+
+private fun findFirstBlockingBox(
+  isHorizontal: Boolean,
+  perp: Float,
+  alongA: Float,
+  alongB: Float,
+  obstacles: List<ComponentObstacleBox>,
+): ComponentObstacleBox? {
+  var best: ComponentObstacleBox? = null
+  var bestDist = Float.MAX_VALUE
+  for (box in obstacles) {
+    if (!segmentHitsBox(isHorizontal, perp, alongA, alongB, box)) continue
+    val centerAlong = if (isHorizontal) (box.left + box.right) * 0.5f else (box.top + box.bottom) * 0.5f
+    val d = kotlin.math.abs(centerAlong - alongA)
+    if (d < bestDist) {
+      bestDist = d
+      best = box
+    }
+  }
+  return best
+}
+
+private fun pickClearBypassCoord(
+  isHorizontal: Boolean,
+  lowEdge: Float,
+  highEdge: Float,
+  alongA: Float,
+  alongB: Float,
+  obstacles: List<ComponentObstacleBox>,
+): Float {
+  val midPerp = (lowEdge + highEdge) * 0.5f
+  val clearanceSteps = floatArrayOf(14f, 26f, 40f, 56f, 76f)
+  val candidates = ArrayList<Float>(clearanceSteps.size * 2)
+  for (c in clearanceSteps) {
+    candidates.add(lowEdge - c)
+    candidates.add(highEdge + c)
+  }
+  val ordered = candidates.sortedBy { kotlin.math.abs(it - midPerp) }
+  for (cand in ordered) {
+    if (!segmentHitsAnyBox(isHorizontal, cand, alongA, alongB, obstacles)) {
+      return cand
+    }
+  }
+  return ordered.first()
+}
+
+private fun isPointInsideBox(
+  p: WirePoint,
+  box: ComponentObstacleBox,
+  pad: Float = 1.5f,
+): Boolean =
+  p.x > box.left + pad &&
+    p.x < box.right - pad &&
+    p.y > box.top + pad &&
+    p.y < box.bottom - pad
+
+private fun avoidComponentObstacles(
+  rawPts: List<WirePoint>,
+  obstacles: List<ComponentObstacleBox>,
+): List<WirePoint> {
+  if (rawPts.size < 2 || obstacles.isEmpty()) return rawPts
+  val pts = simplifyOrthogonalPoints(rawPts).toMutableList()
+  var segIdx = 0
+  var guard = 0
+  val maxGuard = (rawPts.size + obstacles.size) * 8 + 48
+  val visitedKeys = HashSet<String>()
+
+  while (segIdx < pts.size - 1 && guard < maxGuard) {
+    guard++
+    val a = pts[segIdx]
+    val b = pts[segIdx + 1]
+    val isH = kotlin.math.abs(a.y - b.y) <= 0.5f
+    val isV = kotlin.math.abs(a.x - b.x) <= 0.5f
+    if (!isH && !isV) {
+      segIdx++
+      continue
+    }
+    val perp = if (isH) (a.y + b.y) * 0.5f else (a.x + b.x) * 0.5f
+    val alongA = if (isH) a.x else a.y
+    val alongB = if (isH) b.x else b.y
+    val box = findFirstBlockingBox(isH, perp, alongA, alongB, obstacles)
+    if (box == null) {
+      segIdx++
+      continue
+    }
+
+    // If intermediate bend vertices lie inside `box` (e.g. Z-route midX/midY landed inside a part),
+    // span across all consecutive interior points to the first vertex outside `box` and route around it.
+    if (!isPointInsideBox(a, box) && isPointInsideBox(b, box)) {
+      var endIdx = segIdx + 1
+      while (endIdx < pts.lastIndex && isPointInsideBox(pts[endIdx], box)) {
+        endIdx++
+      }
+      val endPt = pts[endIdx]
+      if (!isPointInsideBox(endPt, box)) {
+        val spanKey = "span:${box.id}:${a.x.toInt()},${a.y.toInt()}->${endPt.x.toInt()},${endPt.y.toInt()}"
+        if (!visitedKeys.add(spanKey)) {
+          segIdx++
+          continue
+        }
+        val m = 14f
+        val oL = box.left - m
+        val oR = box.right + m
+        val oT = box.top - m
+        val oB = box.bottom + m
+        val aLeft = a.x <= box.left + 1.5f
+        val aRight = a.x >= box.right - 1.5f
+        val aTop = a.y <= box.top + 1.5f
+        val aBottom = a.y >= box.bottom - 1.5f
+        val bLeft = endPt.x <= box.left + 1.5f
+        val bRight = endPt.x >= box.right - 1.5f
+        val bTop = endPt.y <= box.top + 1.5f
+        val bBottom = endPt.y >= box.bottom - 1.5f
+
+        val spanDetour: List<WirePoint> = when {
+          (aLeft && bRight) || (aRight && bLeft) -> {
+            val effSx = if (aLeft && a.x < oL - 28f && !segmentHitsAnyBox(false, oL, kotlin.math.min(a.y, oT), kotlin.math.max(a.y, oB), obstacles)) oL else if (aLeft) kotlin.math.min(a.x, oL) else if (a.x > oR + 28f && !segmentHitsAnyBox(false, oR, kotlin.math.min(a.y, oT), kotlin.math.max(a.y, oB), obstacles)) oR else kotlin.math.max(a.x, oR)
+            val effEx = if (bLeft && endPt.x < oL - 28f && !segmentHitsAnyBox(false, oL, kotlin.math.min(endPt.y, oT), kotlin.math.max(endPt.y, oB), obstacles)) oL else if (bLeft) kotlin.math.min(endPt.x, oL) else if (endPt.x > oR + 28f && !segmentHitsAnyBox(false, oR, kotlin.math.min(endPt.y, oT), kotlin.math.max(endPt.y, oB), obstacles)) oR else kotlin.math.max(endPt.x, oR)
+            val yBypass = pickClearBypassCoord(
+              isHorizontal = true,
+              lowEdge = box.top,
+              highEdge = box.bottom,
+              alongA = kotlin.math.min(effSx, effEx),
+              alongB = kotlin.math.max(effSx, effEx),
+              obstacles = obstacles,
+            )
+            listOf(
+              a,
+              WirePoint(effSx, a.y),
+              WirePoint(effSx, yBypass),
+              WirePoint(effEx, yBypass),
+              WirePoint(effEx, endPt.y),
+              endPt,
+            )
+          }
+          (aTop && bBottom) || (aBottom && bTop) -> {
+            val effSy = if (aTop && a.y < oT - 28f && !segmentHitsAnyBox(true, oT, kotlin.math.min(a.x, oL), kotlin.math.max(a.x, oR), obstacles)) oT else if (aTop) kotlin.math.min(a.y, oT) else if (a.y > oB + 28f && !segmentHitsAnyBox(true, oB, kotlin.math.min(a.x, oL), kotlin.math.max(a.x, oR), obstacles)) oB else kotlin.math.max(a.y, oB)
+            val effEy = if (bTop && endPt.y < oT - 28f && !segmentHitsAnyBox(true, oT, kotlin.math.min(endPt.x, oL), kotlin.math.max(endPt.x, oR), obstacles)) oT else if (bTop) kotlin.math.min(endPt.y, oT) else if (endPt.y > oB + 28f && !segmentHitsAnyBox(true, oB, kotlin.math.min(endPt.x, oL), kotlin.math.max(endPt.x, oR), obstacles)) oB else kotlin.math.max(endPt.y, oB)
+            val xBypass = pickClearBypassCoord(
+              isHorizontal = false,
+              lowEdge = box.left,
+              highEdge = box.right,
+              alongA = kotlin.math.min(effSy, effEy),
+              alongB = kotlin.math.max(effSy, effEy),
+              obstacles = obstacles,
+            )
+            listOf(
+              a,
+              WirePoint(a.x, effSy),
+              WirePoint(xBypass, effSy),
+              WirePoint(xBypass, effEy),
+              WirePoint(endPt.x, effEy),
+              endPt,
+            )
+          }
+          (aLeft || aRight) && (bTop || bBottom) -> {
+            val sx = if (aLeft) kotlin.math.min(a.x, oL) else kotlin.math.max(a.x, oR)
+            val ey = if (bTop) kotlin.math.min(endPt.y, oT) else kotlin.math.max(endPt.y, oB)
+            listOf(
+              a,
+              WirePoint(sx, a.y),
+              WirePoint(sx, ey),
+              WirePoint(endPt.x, ey),
+              endPt,
+            )
+          }
+          (aTop || aBottom) && (bLeft || bRight) -> {
+            val sy = if (aTop) kotlin.math.min(a.y, oT) else kotlin.math.max(a.y, oB)
+            val ex = if (bLeft) kotlin.math.min(endPt.x, oL) else kotlin.math.max(endPt.x, oR)
+            listOf(
+              a,
+              WirePoint(a.x, sy),
+              WirePoint(ex, sy),
+              WirePoint(ex, endPt.y),
+              endPt,
+            )
+          }
+          aLeft && bLeft -> listOf(a, WirePoint(kotlin.math.min(kotlin.math.min(a.x, endPt.x), oL), a.y), WirePoint(kotlin.math.min(kotlin.math.min(a.x, endPt.x), oL), endPt.y), endPt)
+          aRight && bRight -> listOf(a, WirePoint(kotlin.math.max(kotlin.math.max(a.x, endPt.x), oR), a.y), WirePoint(kotlin.math.max(kotlin.math.max(a.x, endPt.x), oR), endPt.y), endPt)
+          aTop && bTop -> listOf(a, WirePoint(a.x, kotlin.math.min(kotlin.math.min(a.y, endPt.y), oT)), WirePoint(endPt.x, kotlin.math.min(kotlin.math.min(a.y, endPt.y), oT)), endPt)
+          else -> listOf(a, WirePoint(a.x, kotlin.math.max(kotlin.math.max(a.y, endPt.y), oB)), WirePoint(endPt.x, kotlin.math.max(kotlin.math.max(a.y, endPt.y), oB)), endPt)
+        }
+
+        val cleanedSpan = simplifyOrthogonalPoints(spanDetour)
+        for (removeIdx in endIdx downTo segIdx) {
+          pts.removeAt(removeIdx)
+        }
+        pts.addAll(segIdx, cleanedSpan)
+        continue
+      }
+    }
+
+    val visitKey = "${box.id}:$isH:${perp.toInt()}:${alongA.toInt()}:${alongB.toInt()}"
+    if (!visitedKeys.add(visitKey)) {
+      segIdx++
+      continue
+    }
+
+    val detour: List<WirePoint> = if (isH) {
+      val dir = if (b.x >= a.x) 1f else -1f
+      val aExitsRight = kotlin.math.abs(a.x - box.right) <= 2f && b.x < a.x - 1f
+      val aExitsLeft = kotlin.math.abs(a.x - box.left) <= 2f && b.x > a.x + 1f
+      val bEntersRight = kotlin.math.abs(b.x - box.right) <= 2f && a.x < b.x - 1f
+      val bEntersLeft = kotlin.math.abs(b.x - box.left) <= 2f && a.x > b.x + 1f
+      val enterX: Float? = if (dir > 0f) {
+        when {
+          aExitsLeft -> box.left - 14f
+          a.x <= box.left + 1.5f -> kotlin.math.max(a.x, box.left - 14f)
+          else -> null
+        }
+      } else {
+        when {
+          aExitsRight -> box.right + 14f
+          a.x >= box.right - 1.5f -> kotlin.math.min(a.x, box.right + 14f)
+          else -> null
+        }
+      }
+      val exitX: Float? = if (dir > 0f) {
+        when {
+          bEntersRight -> box.right + 14f
+          b.x >= box.right - 1.5f -> kotlin.math.min(b.x, box.right + 14f)
+          else -> null
+        }
+      } else {
+        when {
+          bEntersLeft -> box.left - 14f
+          b.x <= box.left + 1.5f -> kotlin.math.max(b.x, box.left - 14f)
+          else -> null
+        }
+      }
+      val spanMinX = kotlin.math.min(enterX ?: a.x, exitX ?: b.x)
+      val spanMaxX = kotlin.math.max(enterX ?: a.x, exitX ?: b.x)
+      val yBypass = pickClearBypassCoord(
+        isHorizontal = true,
+        lowEdge = box.top,
+        highEdge = box.bottom,
+        alongA = spanMinX,
+        alongB = spanMaxX,
+        obstacles = obstacles,
+      )
+      when {
+        enterX != null && exitX != null -> listOf(
+          a,
+          WirePoint(enterX, a.y),
+          WirePoint(enterX, yBypass),
+          WirePoint(exitX, yBypass),
+          WirePoint(exitX, b.y),
+          b,
+        )
+        enterX != null -> listOf(
+          a,
+          WirePoint(enterX, a.y),
+          WirePoint(enterX, yBypass),
+          WirePoint(b.x, yBypass),
+          b,
+        )
+        exitX != null -> listOf(
+          a,
+          WirePoint(a.x, yBypass),
+          WirePoint(exitX, yBypass),
+          WirePoint(exitX, b.y),
+          b,
+        )
+        else -> listOf(
+          a,
+          WirePoint(a.x, yBypass),
+          WirePoint(b.x, yBypass),
+          b,
+        )
+      }
+    } else {
+      val dir = if (b.y >= a.y) 1f else -1f
+      val aExitsTop = kotlin.math.abs(a.y - box.top) <= 2f && b.y > a.y + 1f
+      val aExitsBottom = kotlin.math.abs(a.y - box.bottom) <= 2f && b.y < a.y - 1f
+      val bEntersTop = kotlin.math.abs(b.y - box.top) <= 2f && a.y > b.y + 1f
+      val bEntersBottom = kotlin.math.abs(b.y - box.bottom) <= 2f && a.y < b.y - 1f
+      val enterY: Float? = if (dir > 0f) {
+        when {
+          aExitsTop -> box.top - 14f
+          a.y <= box.top + 1.5f -> kotlin.math.max(a.y, box.top - 14f)
+          else -> null
+        }
+      } else {
+        when {
+          aExitsBottom -> box.bottom + 14f
+          a.y >= box.bottom - 1.5f -> kotlin.math.min(a.y, box.bottom + 14f)
+          else -> null
+        }
+      }
+      val exitY: Float? = if (dir > 0f) {
+        when {
+          bEntersBottom -> box.bottom + 14f
+          b.y >= box.bottom - 1.5f -> kotlin.math.min(b.y, box.bottom + 14f)
+          else -> null
+        }
+      } else {
+        when {
+          bEntersTop -> box.top - 14f
+          b.y <= box.top + 1.5f -> kotlin.math.max(b.y, box.top - 14f)
+          else -> null
+        }
+      }
+      val spanMinY = kotlin.math.min(enterY ?: a.y, exitY ?: b.y)
+      val spanMaxY = kotlin.math.max(enterY ?: a.y, exitY ?: b.y)
+      val xBypass = pickClearBypassCoord(
+        isHorizontal = false,
+        lowEdge = box.left,
+        highEdge = box.right,
+        alongA = spanMinY,
+        alongB = spanMaxY,
+        obstacles = obstacles,
+      )
+      when {
+        enterY != null && exitY != null -> listOf(
+          a,
+          WirePoint(a.x, enterY),
+          WirePoint(xBypass, enterY),
+          WirePoint(xBypass, exitY),
+          WirePoint(b.x, exitY),
+          b,
+        )
+        enterY != null -> listOf(
+          a,
+          WirePoint(a.x, enterY),
+          WirePoint(xBypass, enterY),
+          WirePoint(xBypass, b.y),
+          b,
+        )
+        exitY != null -> listOf(
+          a,
+          WirePoint(xBypass, a.y),
+          WirePoint(xBypass, exitY),
+          WirePoint(b.x, exitY),
+          b,
+        )
+        else -> listOf(
+          a,
+          WirePoint(xBypass, a.y),
+          WirePoint(xBypass, b.y),
+          b,
+        )
+      }
+    }
+
+    val cleanedDetour = simplifyOrthogonalPoints(detour)
+    pts.removeAt(segIdx + 1)
+    pts.removeAt(segIdx)
+    pts.addAll(segIdx, cleanedDetour)
+  }
+  return simplifyOrthogonalPoints(pts)
+}
+
 private fun hasCollinearOverlap(
   isHorizontal: Boolean,
   perp: Float,
@@ -513,6 +946,7 @@ private val ORTHO_LANE_DELTAS = floatArrayOf(
 private fun separateWireAgainstPlaced(
   rawPts: List<WirePoint>,
   placed: List<PlacedOrthoSegment>,
+  obstacles: List<ComponentObstacleBox> = emptyList(),
 ): List<WirePoint> {
   if (rawPts.size < 2 || placed.isEmpty()) return rawPts
   val pts = rawPts.toMutableList()
@@ -545,16 +979,17 @@ private fun separateWireAgainstPlaced(
     }
 
     if (!touchesStartPin && !touchesEndPin) {
-      // Interior segment: shift perpendicular along neighboring vertical/horizontal legs
+      // Interior segment: shift perpendicular along neighboring vertical/horizontal legs without hitting parts
       val prev = pts[segIdx - 1]
       val next = pts[segIdx + 2]
       val prevAlong = if (isH) prev.y else prev.x
       val nextAlong = if (isH) next.y else next.x
       var chosenDelta: Float? = null
-      // Pass 1: avoid overlap AND keep neighbor stubs >= 10dp where possible
+      // Pass 1: avoid overlap, avoid parts, AND keep neighbor stubs >= 10dp where possible
       for (d in ORTHO_LANE_DELTAS) {
         val candPerp = perp + d
         if (!hasCollinearOverlap(isH, candPerp, alongA, alongB, placed) &&
+          !segmentHitsAnyBox(isH, candPerp, alongA, alongB, obstacles) &&
           kotlin.math.abs(candPerp - prevAlong) >= 10f &&
           kotlin.math.abs(candPerp - nextAlong) >= 10f
         ) {
@@ -562,7 +997,19 @@ private fun separateWireAgainstPlaced(
           break
         }
       }
-      // Pass 2: accept any free parallel lane even near neighbor coordinate
+      // Pass 2: avoid overlap and avoid parts even near neighbor coordinate
+      if (chosenDelta == null) {
+        for (d in ORTHO_LANE_DELTAS) {
+          val candPerp = perp + d
+          if (!hasCollinearOverlap(isH, candPerp, alongA, alongB, placed) &&
+            !segmentHitsAnyBox(isH, candPerp, alongA, alongB, obstacles)
+          ) {
+            chosenDelta = d
+            break
+          }
+        }
+      }
+      // Pass 3: fallback free parallel lane
       if (chosenDelta == null) {
         for (d in ORTHO_LANE_DELTAS) {
           val candPerp = perp + d
@@ -593,7 +1040,8 @@ private fun separateWireAgainstPlaced(
         val testB = if (touchesEndPin) alongB - dir * stub else alongB
         val candPerp = perp + d
         if (kotlin.math.abs(testB - testA) >= 8f &&
-          !hasCollinearOverlap(isH, candPerp, testA, testB, placed)
+          !hasCollinearOverlap(isH, candPerp, testA, testB, placed) &&
+          !segmentHitsAnyBox(isH, candPerp, testA, testB, obstacles)
         ) {
           chosenDelta = d
           chosenStub = stub
@@ -677,6 +1125,7 @@ fun resolveDocumentWirePolylines(
   if (wires.isEmpty()) return emptyMap()
   val result = LinkedHashMap<String, List<WirePoint>>(wires.size)
   val placed = mutableListOf<PlacedOrthoSegment>()
+  val obstacles = buildObstacleBoxes(compMap)
   for (w in wires) {
     val fc = compMap[w.fromComponentId] ?: continue
     val tc = compMap[w.toComponentId] ?: continue
@@ -687,7 +1136,9 @@ fun resolveDocumentWirePolylines(
     val finalPts = if (w.id == skipDeconflictWireId) {
       basePts
     } else {
-      separateWireAgainstPlaced(basePts, placed)
+      val clearPts = avoidComponentObstacles(basePts, obstacles)
+      val deconflicted = separateWireAgainstPlaced(clearPts, placed, obstacles)
+      avoidComponentObstacles(deconflicted, obstacles)
     }
     result[w.id] = finalPts
     for (i in 0 until finalPts.size - 1) {
@@ -772,80 +1223,167 @@ data class HarnessDocument(
 )
 
 object ComponentPinCatalog {
-  fun pinsFor(component: PlacedComponent): List<PinDefinition> = when (component.type) {
-    ComponentType.STATOR_COIL -> when (component.statorType) {
-      StatorType.FOUR_WIRE_HALF_WAVE -> listOf(
-        PinDefinition("AC_OUT", "AC", PinSide.RIGHT, 0.22f, WireColor.YELLOW),
-        PinDefinition("EXCITER", "EXC", PinSide.RIGHT, 0.48f, WireColor.BLACK_RED),
-        PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.74f, WireColor.BLUE_YELLOW),
-        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
-      )
-      StatorType.FIVE_WIRE_HALF_WAVE -> listOf(
-        PinDefinition("AC_OUT", "YEL", PinSide.RIGHT, 0.18f, WireColor.YELLOW),
-        PinDefinition("CHARGE", "WHT", PinSide.RIGHT, 0.39f, WireColor.WHITE),
-        PinDefinition("EXCITER", "EXC", PinSide.RIGHT, 0.60f, WireColor.BLACK_RED),
-        PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.82f, WireColor.BLUE_YELLOW),
-        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
-      )
-      StatorType.FOUR_WIRE_FULL_WAVE -> listOf(
-        PinDefinition("AC_OUT", "AC1", PinSide.RIGHT, 0.22f, WireColor.YELLOW),
-        PinDefinition("AC_2", "AC2", PinSide.RIGHT, 0.48f, WireColor.WHITE),
-        PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.74f, WireColor.BLUE_YELLOW),
-        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
-      )
-      StatorType.FIVE_WIRE_FULL_WAVE -> listOf(
-        PinDefinition("AC_OUT", "AC1", PinSide.RIGHT, 0.18f, WireColor.YELLOW),
-        PinDefinition("AC_2", "AC2", PinSide.RIGHT, 0.39f, WireColor.WHITE),
-        PinDefinition("EXCITER", "EXC", PinSide.RIGHT, 0.60f, WireColor.BLACK_RED),
-        PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.82f, WireColor.BLUE_YELLOW),
-        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
-      )
-    }
-    ComponentType.CDI_UNIT -> when (component.cdiMode) {
-      CdiMode.FOUR_PIN_LIFAN -> listOf(
-        PinDefinition("AC_PWR", "EXC", PinSide.LEFT, 0.28f, WireColor.BLACK_RED),
-        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.72f, WireColor.BLUE_YELLOW),
-        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.38f, WireColor.BLACK_YELLOW),
-        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
-      )
-      CdiMode.FOUR_PIN_XRM -> listOf(
-        PinDefinition("AC_PWR", "+12V", PinSide.LEFT, 0.28f, WireColor.RED),
-        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.72f, WireColor.BLUE_YELLOW),
-        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.38f, WireColor.BLACK_YELLOW),
-        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
-      )
-      CdiMode.AC_CDI, CdiMode.RACING_AC_CDI -> listOf(
-        PinDefinition("AC_PWR", "EXC", PinSide.LEFT, 0.24f, WireColor.BLACK_RED),
-        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.52f, WireColor.BLUE_YELLOW),
-        PinDefinition("KILL", "KILL", PinSide.LEFT, 0.80f, WireColor.BLACK_WHITE),
-        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
-        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
-      )
-      CdiMode.TCI_IGNITION -> listOf(
-        PinDefinition("AC_PWR", "+12V", PinSide.LEFT, 0.24f, WireColor.RED),
-        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.52f, WireColor.BLUE_YELLOW),
-        PinDefinition("KILL", "KILL", PinSide.LEFT, 0.80f, WireColor.BLACK_WHITE),
-        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
-        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
-      )
-      CdiMode.SIX_PIN_AC -> listOf(
-        PinDefinition("AC_PWR", "EXC", PinSide.LEFT, 0.20f, WireColor.BLACK_RED),
-        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.48f, WireColor.BLUE_YELLOW),
-        PinDefinition("KILL", "KILL", PinSide.LEFT, 0.76f, WireColor.BLACK_WHITE),
-        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
-        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.30f, WireColor.GREEN),
-        PinDefinition("GND_2", "GND2", PinSide.BOTTOM, 0.70f, WireColor.GREEN),
-      )
-      CdiMode.DC_CDI -> listOf(
-        PinDefinition("AC_PWR", "+12V", PinSide.LEFT, 0.20f, WireColor.RED),
-        PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.48f, WireColor.BLUE_YELLOW),
-        PinDefinition("KILL", "KILL", PinSide.LEFT, 0.76f, WireColor.BLACK_WHITE),
-        PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
-        PinDefinition("GND", "GND", PinSide.BOTTOM, 0.30f, WireColor.GREEN),
-        PinDefinition("GND_2", "GND2", PinSide.BOTTOM, 0.70f, WireColor.GREEN),
+  fun terminalPinsForCount(count: Int): List<PinDefinition> {
+    val n = count.coerceIn(1, 10)
+    val palette = listOf(
+      WireColor.RED,
+      WireColor.BLACK,
+      WireColor.YELLOW,
+      WireColor.BLUE,
+      WireColor.WHITE,
+      WireColor.GREEN,
+      WireColor.ORANGE,
+      WireColor.GREY,
+      WireColor.BROWN,
+      WireColor.PURPLE,
+    )
+    return (0 until n).flatMap { i ->
+      val num = i + 1
+      val frac = if (n == 1) 0.50f else 0.12f + (i.toFloat() + 0.5f) * (0.76f / n.toFloat())
+      val col = palette[i % palette.size]
+      listOf(
+        PinDefinition(
+          id = "T${num}_TOP",
+          label = "$num",
+          side = PinSide.TOP,
+          offsetFraction = frac,
+          recommendedColor = col,
+        ),
+        PinDefinition(
+          id = "T${num}_BOT",
+          label = "$num",
+          side = PinSide.BOTTOM,
+          offsetFraction = frac,
+          recommendedColor = col,
+        ),
       )
     }
-    else -> pinsFor(component.type)
+  }
+
+  fun pinsFor(component: PlacedComponent): List<PinDefinition> {
+    val basePins = when (component.type) {
+      ComponentType.TERMINAL_BLOCK -> terminalPinsForCount(component.effectiveTerminalCount())
+      ComponentType.STATOR_COIL -> when (component.statorType) {
+        StatorType.FOUR_WIRE_HALF_WAVE -> listOf(
+          PinDefinition("AC_OUT", "AC", PinSide.RIGHT, 0.22f, WireColor.YELLOW),
+          PinDefinition("EXCITER", "EXC", PinSide.RIGHT, 0.48f, WireColor.BLACK_RED),
+          PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.74f, WireColor.BLUE_YELLOW),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        StatorType.FIVE_WIRE_HALF_WAVE -> listOf(
+          PinDefinition("AC_OUT", "YEL", PinSide.RIGHT, 0.18f, WireColor.YELLOW),
+          PinDefinition("CHARGE", "WHT", PinSide.RIGHT, 0.39f, WireColor.WHITE),
+          PinDefinition("EXCITER", "EXC", PinSide.RIGHT, 0.60f, WireColor.BLACK_RED),
+          PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.82f, WireColor.BLUE_YELLOW),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        StatorType.FOUR_WIRE_FULL_WAVE -> listOf(
+          PinDefinition("AC_OUT", "AC1", PinSide.RIGHT, 0.22f, WireColor.YELLOW),
+          PinDefinition("AC_2", "AC2", PinSide.RIGHT, 0.48f, WireColor.WHITE),
+          PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.74f, WireColor.BLUE_YELLOW),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        StatorType.FIVE_WIRE_FULL_WAVE -> listOf(
+          PinDefinition("AC_OUT", "AC1", PinSide.RIGHT, 0.18f, WireColor.YELLOW),
+          PinDefinition("AC_2", "AC2", PinSide.RIGHT, 0.39f, WireColor.WHITE),
+          PinDefinition("EXCITER", "EXC", PinSide.RIGHT, 0.60f, WireColor.BLACK_RED),
+          PinDefinition("PICKUP", "PU", PinSide.RIGHT, 0.82f, WireColor.BLUE_YELLOW),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+      }
+      ComponentType.CDI_UNIT -> when (component.cdiMode) {
+        CdiMode.FOUR_PIN_LIFAN -> listOf(
+          PinDefinition("AC_PWR", "EXC", PinSide.LEFT, 0.28f, WireColor.BLACK_RED),
+          PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.72f, WireColor.BLUE_YELLOW),
+          PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.38f, WireColor.BLACK_YELLOW),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        CdiMode.FOUR_PIN_XRM -> listOf(
+          PinDefinition("AC_PWR", "+12V", PinSide.LEFT, 0.28f, WireColor.RED),
+          PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.72f, WireColor.BLUE_YELLOW),
+          PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.38f, WireColor.BLACK_YELLOW),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        CdiMode.AC_CDI, CdiMode.RACING_AC_CDI -> listOf(
+          PinDefinition("AC_PWR", "EXC", PinSide.LEFT, 0.24f, WireColor.BLACK_RED),
+          PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.52f, WireColor.BLUE_YELLOW),
+          PinDefinition("KILL", "KILL", PinSide.LEFT, 0.80f, WireColor.BLACK_WHITE),
+          PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        CdiMode.TCI_IGNITION -> listOf(
+          PinDefinition("AC_PWR", "+12V", PinSide.LEFT, 0.24f, WireColor.RED),
+          PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.52f, WireColor.BLUE_YELLOW),
+          PinDefinition("KILL", "KILL", PinSide.LEFT, 0.80f, WireColor.BLACK_WHITE),
+          PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        CdiMode.SIX_PIN_AC -> listOf(
+          PinDefinition("AC_PWR", "EXC", PinSide.LEFT, 0.20f, WireColor.BLACK_RED),
+          PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.48f, WireColor.BLUE_YELLOW),
+          PinDefinition("KILL", "KILL", PinSide.LEFT, 0.76f, WireColor.BLACK_WHITE),
+          PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.30f, WireColor.GREEN),
+          PinDefinition("GND_2", "GND2", PinSide.BOTTOM, 0.70f, WireColor.GREEN),
+        )
+        CdiMode.DC_CDI -> listOf(
+          PinDefinition("AC_PWR", "+12V", PinSide.LEFT, 0.20f, WireColor.RED),
+          PinDefinition("PICKUP", "PU", PinSide.LEFT, 0.48f, WireColor.BLUE_YELLOW),
+          PinDefinition("KILL", "KILL", PinSide.LEFT, 0.76f, WireColor.BLACK_WHITE),
+          PinDefinition("COIL_OUT", "COIL", PinSide.RIGHT, 0.35f, WireColor.BLACK_YELLOW),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.30f, WireColor.GREEN),
+          PinDefinition("GND_2", "GND2", PinSide.BOTTOM, 0.70f, WireColor.GREEN),
+        )
+      }
+      ComponentType.REGULATOR_RECTIFIER -> when (component.regulatorType) {
+        RegulatorType.HALF_WAVE_AC -> listOf(
+          PinDefinition("AC_IN", "YEL", PinSide.LEFT, 0.28f, WireColor.YELLOW),
+          PinDefinition("SENSE", "WHT", PinSide.LEFT, 0.72f, WireColor.WHITE),
+          PinDefinition("DC_OUT", "+14V", PinSide.RIGHT, 0.45f, WireColor.RED),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        RegulatorType.FULL_WAVE_SHUNT,
+        RegulatorType.MOSFET_SERIES -> listOf(
+          PinDefinition("AC_IN", "AC1", PinSide.LEFT, 0.28f, WireColor.YELLOW),
+          PinDefinition("SENSE", "AC2", PinSide.LEFT, 0.72f, WireColor.PINK),
+          PinDefinition("DC_OUT", "+14V", PinSide.RIGHT, 0.45f, WireColor.RED),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        RegulatorType.HALF_WAVE_5PIN -> listOf(
+          PinDefinition("AC_IN", "YEL", PinSide.LEFT, 0.28f, WireColor.YELLOW),
+          PinDefinition("SENSE", "WHT", PinSide.LEFT, 0.72f, WireColor.WHITE),
+          PinDefinition("DC_OUT", "+14V", PinSide.RIGHT, 0.28f, WireColor.RED),
+          PinDefinition("IGN_SENSE", "SNS+", PinSide.RIGHT, 0.72f, WireColor.BLACK),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        RegulatorType.FULL_WAVE_5PIN -> listOf(
+          PinDefinition("AC_IN", "AC1", PinSide.LEFT, 0.28f, WireColor.YELLOW),
+          PinDefinition("SENSE", "AC2", PinSide.LEFT, 0.72f, WireColor.PINK),
+          PinDefinition("DC_OUT", "+14V", PinSide.RIGHT, 0.28f, WireColor.RED),
+          PinDefinition("IGN_SENSE", "SNS+", PinSide.RIGHT, 0.72f, WireColor.BLACK),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+        RegulatorType.AC_ONLY_LIMITER -> listOf(
+          PinDefinition("AC_IN", "AC", PinSide.LEFT, 0.30f, WireColor.YELLOW),
+          PinDefinition("SENSE", "SNS", PinSide.LEFT, 0.70f, WireColor.WHITE),
+          PinDefinition("DC_OUT", "N/C", PinSide.RIGHT, 0.45f, WireColor.RED),
+          PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
+        )
+      }
+      else -> pinsFor(component.type)
+    }
+    return if (component.rotatedVertical) {
+      basePins.map { p ->
+        when (p.side) {
+          PinSide.LEFT -> p.copy(side = PinSide.TOP, offsetFraction = 1f - p.offsetFraction)
+          PinSide.TOP -> p.copy(side = PinSide.RIGHT, offsetFraction = p.offsetFraction)
+          PinSide.RIGHT -> p.copy(side = PinSide.BOTTOM, offsetFraction = 1f - p.offsetFraction)
+          PinSide.BOTTOM -> p.copy(side = PinSide.LEFT, offsetFraction = p.offsetFraction)
+        }
+      }
+    } else {
+      basePins
+    }
   }
 
   fun pinsFor(type: ComponentType): List<PinDefinition> = when (type) {
@@ -856,9 +1394,9 @@ object ComponentPinCatalog {
       PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
     )
     ComponentType.REGULATOR_RECTIFIER -> listOf(
-      PinDefinition("AC_IN", "AC", PinSide.LEFT, 0.30f, WireColor.YELLOW),
-      PinDefinition("SENSE", "AC2/S", PinSide.LEFT, 0.70f, WireColor.WHITE),
-      PinDefinition("DC_OUT", "+14V", PinSide.RIGHT, 0.35f, WireColor.RED),
+      PinDefinition("AC_IN", "AC1", PinSide.LEFT, 0.28f, WireColor.YELLOW),
+      PinDefinition("SENSE", "AC2", PinSide.LEFT, 0.72f, WireColor.PINK),
+      PinDefinition("DC_OUT", "+14V", PinSide.RIGHT, 0.45f, WireColor.RED),
       PinDefinition("GND", "GND", PinSide.BOTTOM, 0.50f, WireColor.GREEN),
     )
     ComponentType.BATTERY_12V -> listOf(
@@ -1004,8 +1542,6 @@ object ComponentPinCatalog {
     )
     ComponentType.GROUND_BUS -> listOf(
       PinDefinition("GND", "GND", PinSide.TOP, 0.50f, WireColor.GREEN),
-      PinDefinition("GND_L", "GND", PinSide.LEFT, 0.50f, WireColor.GREEN),
-      PinDefinition("GND_R", "GND", PinSide.RIGHT, 0.50f, WireColor.GREEN),
     )
     ComponentType.JUNCTION_NODE -> listOf(
       PinDefinition("A", "A", PinSide.LEFT, 0.50f, WireColor.RED),
@@ -1013,6 +1549,7 @@ object ComponentPinCatalog {
       PinDefinition("C", "C", PinSide.RIGHT, 0.50f, WireColor.RED),
       PinDefinition("D", "D", PinSide.BOTTOM, 0.50f, WireColor.RED),
     )
+    ComponentType.TERMINAL_BLOCK -> terminalPinsForCount(4)
     ComponentType.NE555_DELAY_OFF,
     ComponentType.NE555_DELAY_ON,
     ComponentType.MONOSTABLE_TIMER -> listOf(

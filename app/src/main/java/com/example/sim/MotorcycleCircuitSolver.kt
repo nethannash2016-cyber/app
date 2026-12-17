@@ -55,6 +55,8 @@ object MotorcycleCircuitSolver {
     lateinit var regSourceRoots: HashMap<String, Float>
     lateinit var shortRoots: HashSet<String>
     lateinit var regOvervoltageIds: HashSet<String>
+    lateinit var regSenseOpenIds: HashSet<String>
+    lateinit var regSenseShortIds: HashSet<String>
     lateinit var halfWaveRegOnFullWaveStatorIds: HashSet<String>
     lateinit var acLimitedRoots: HashSet<String>
     var maxRegChargeEfficiency = 1.0f
@@ -87,14 +89,17 @@ object MotorcycleCircuitSolver {
 
       for (c in components) {
         when (c.type) {
-          ComponentType.GROUND_BUS -> {
-            union(pinKey(c.id, "GND"), pinKey(c.id, "GND_L"))
-            union(pinKey(c.id, "GND"), pinKey(c.id, "GND_R"))
-          }
+          ComponentType.GROUND_BUS -> Unit
           ComponentType.JUNCTION_NODE -> {
             union(pinKey(c.id, "A"), pinKey(c.id, "B"))
             union(pinKey(c.id, "A"), pinKey(c.id, "C"))
             union(pinKey(c.id, "A"), pinKey(c.id, "D"))
+          }
+          ComponentType.TERMINAL_BLOCK -> {
+            val n = c.effectiveTerminalCount()
+            for (i in 1..n) {
+              union(pinKey(c.id, "T${i}_TOP"), pinKey(c.id, "T${i}_BOT"))
+            }
           }
           ComponentType.MAIN_FUSE -> {
             if (!c.fuseBlown) {
@@ -275,6 +280,8 @@ object MotorcycleCircuitSolver {
       regSourceRoots = HashMap()
       shortRoots = HashSet()
       regOvervoltageIds = HashSet()
+      regSenseOpenIds = HashSet()
+      regSenseShortIds = HashSet()
       halfWaveRegOnFullWaveStatorIds = HashSet()
       acLimitedRoots = HashSet()
       maxRegChargeEfficiency = 1.0f
@@ -304,10 +311,25 @@ object MotorcycleCircuitSolver {
           }
           val regGrounded = groundRoots.contains(find(pinKey(c.id, "GND")))
           val dcRoot = find(pinKey(c.id, "DC_OUT"))
+          val isFivePin = c.regulatorType.pinCount == 5
+          val ignSenseRoot = if (isFivePin) find(pinKey(c.id, "IGN_SENSE")) else ""
+          val senseShorted = isFivePin && groundRoots.contains(ignSenseRoot)
+          if (senseShorted) {
+            regSenseShortIds.add(c.id)
+            shortRoots.add(ignSenseRoot)
+          }
+          val senseLive = isFivePin && !senseShorted && (
+            batterySourceRoots.containsKey(ignSenseRoot) ||
+              regSourceRoots.containsKey(ignSenseRoot) ||
+              ignSenseRoot == dcRoot
+            )
           if (acConnected && engineRpm > 50f) {
             if (regGrounded) {
               acLimitedRoots.add(acRoot)
               acLimitedRoots.add(senseRoot)
+              if (isFivePin && !senseLive && !senseShorted) {
+                regSenseOpenIds.add(c.id)
+              }
               when (c.regulatorType) {
                 RegulatorType.AC_ONLY_LIMITER -> {
                   // AC shunt limiter only caps AC lighting rail; no DC battery charge output
@@ -319,6 +341,17 @@ object MotorcycleCircuitSolver {
                   if (groundRoots.contains(dcRoot)) shortRoots.add(dcRoot)
                   else regSourceRoots[dcRoot] = max(regSourceRoots[dcRoot] ?: 0f, regV)
                 }
+                RegulatorType.HALF_WAVE_5PIN -> {
+                  val regV = if (senseLive) {
+                    min(14.15f, 12.0f + (engineRpm / 2350f) * 2.15f).coerceAtLeast(12.2f)
+                  } else {
+                    min(14.95f, 12.3f + (engineRpm / 2100f) * 2.65f).coerceAtLeast(12.4f)
+                  }
+                  maxRegChargeEfficiency = max(maxRegChargeEfficiency, if (isFullWaveStatorFed) 0.78f else 0.62f)
+                  if (isFullWaveStatorFed) halfWaveRegOnFullWaveStatorIds.add(c.id)
+                  if (groundRoots.contains(dcRoot)) shortRoots.add(dcRoot)
+                  else regSourceRoots[dcRoot] = max(regSourceRoots[dcRoot] ?: 0f, regV)
+                }
                 RegulatorType.FULL_WAVE_SHUNT -> {
                   val regV = if (isFullWaveStatorFed) {
                     min(14.35f, 12.1f + (engineRpm / 1900f) * 2.25f).coerceAtLeast(12.4f)
@@ -326,6 +359,20 @@ object MotorcycleCircuitSolver {
                     min(14.15f, 11.75f + (engineRpm / 2250f) * 2.4f).coerceAtLeast(12.15f)
                   }
                   maxRegChargeEfficiency = max(maxRegChargeEfficiency, if (isFullWaveStatorFed) 1.30f else 1.0f)
+                  if (groundRoots.contains(dcRoot)) shortRoots.add(dcRoot)
+                  else regSourceRoots[dcRoot] = max(regSourceRoots[dcRoot] ?: 0f, regV)
+                }
+                RegulatorType.FULL_WAVE_5PIN -> {
+                  val regV = if (senseLive) {
+                    if (isFullWaveStatorFed) {
+                      min(14.40f, 12.3f + (engineRpm / 1700f) * 2.10f).coerceAtLeast(12.5f)
+                    } else {
+                      min(14.20f, 12.0f + (engineRpm / 2050f) * 2.20f).coerceAtLeast(12.25f)
+                    }
+                  } else {
+                    min(15.10f, 12.5f + (engineRpm / 1600f) * 2.60f).coerceAtLeast(12.6f)
+                  }
+                  maxRegChargeEfficiency = max(maxRegChargeEfficiency, if (isFullWaveStatorFed) 1.38f else 1.05f)
                   if (groundRoots.contains(dcRoot)) shortRoots.add(dcRoot)
                   else regSourceRoots[dcRoot] = max(regSourceRoots[dcRoot] ?: 0f, regV)
                 }
@@ -542,6 +589,23 @@ object MotorcycleCircuitSolver {
           )
         )
       }
+      if (regSenseShortIds.contains(c.id)) {
+        diagnostics.add(
+          DiagnosticMessage(
+            DiagnosticSeverity.FAULT,
+            "5-Pin Reg Sense Shorted",
+            "${c.label} SNS+ (Black) is shorted to Chassis Ground!"
+          )
+        )
+      } else if (regSenseOpenIds.contains(c.id)) {
+        diagnostics.add(
+          DiagnosticMessage(
+            DiagnosticSeverity.WARNING,
+            "5-Pin IGN_SENSE Open",
+            "Connect ${c.label} SNS+ (Black) to Key ACC +12V for stable 14.2-14.4V clamping."
+          )
+        )
+      }
       if (statorFloatingShortIds.contains(c.id)) {
         diagnostics.add(
           DiagnosticMessage(
@@ -675,6 +739,15 @@ object MotorcycleCircuitSolver {
 
     for (c in components) {
       when (c.type) {
+        ComponentType.REGULATOR_RECTIFIER -> {
+          if (c.regulatorType.pinCount == 5 && isGrounded(c.id, "GND")) {
+            val snsV = pinDcVoltage(c.id, "IGN_SENSE")
+            if (snsV >= 5.0f) {
+              addPinLoad(c.id, "IGN_SENSE", 0.06f)
+              totalDcLoadAmps += 0.06f
+            }
+          }
+        }
         ComponentType.HEADLIGHT -> {
           val grounded = isGrounded(c.id, "GND")
           val loDc = pinDcVoltage(c.id, "LO")
@@ -1246,7 +1319,8 @@ object MotorcycleCircuitSolver {
       val regMax = regSourceRoots.values.maxOrNull() ?: 0f
       if (regMax > vOpen && regOvervoltageIds.isEmpty()) {
         netChargingAmps = ((regMax - vOpen) * 2.4f * maxRegChargeEfficiency - totalDcLoadAmps * 0.15f).coerceIn(0f, 10.5f)
-        netBatteryVoltage = (regMax - totalDcLoadAmps * 0.015f).coerceIn(11.0f, 14.4f)
+        val regClampMax = if (regSenseOpenIds.isNotEmpty()) 15.2f else 14.4f
+        netBatteryVoltage = (regMax - totalDcLoadAmps * 0.015f).coerceIn(11.0f, regClampMax)
       } else {
         netChargingAmps = -totalDcLoadAmps
         netBatteryVoltage = (vOpen - vSag).coerceAtLeast(8.8f)
@@ -1270,14 +1344,17 @@ object MotorcycleCircuitSolver {
       }
       for (other in components) {
         when (other.type) {
-          ComponentType.GROUND_BUS -> {
-            link(pinKey(other.id, "GND"), pinKey(other.id, "GND_L"))
-            link(pinKey(other.id, "GND"), pinKey(other.id, "GND_R"))
-          }
+          ComponentType.GROUND_BUS -> Unit
           ComponentType.JUNCTION_NODE -> {
             link(pinKey(other.id, "A"), pinKey(other.id, "B"))
             link(pinKey(other.id, "A"), pinKey(other.id, "C"))
             link(pinKey(other.id, "A"), pinKey(other.id, "D"))
+          }
+          ComponentType.TERMINAL_BLOCK -> {
+            val n = other.effectiveTerminalCount()
+            for (i in 1..n) {
+              link(pinKey(other.id, "T${i}_TOP"), pinKey(other.id, "T${i}_BOT"))
+            }
           }
           ComponentType.MAIN_FUSE -> if (other.id != fuse.id && !other.fuseBlown) {
             link(pinKey(other.id, "IN"), pinKey(other.id, "OUT"))
@@ -1457,22 +1534,31 @@ object MotorcycleCircuitSolver {
           val acIn = statorAcRoots.contains(findRoot(pinKey(c.id, "AC_IN"))) ||
             statorAcRoots.contains(findRoot(pinKey(c.id, "SENSE")))
           val outV = pinDcVoltage(c.id, "DC_OUT")
-          val faulted = regOvervoltageIds.contains(c.id)
+          val faulted = regOvervoltageIds.contains(c.id) || regSenseShortIds.contains(c.id)
+          val senseOpen = regSenseOpenIds.contains(c.id)
+          val senseShort = regSenseShortIds.contains(c.id)
           val isAcLimiter = c.regulatorType == RegulatorType.AC_ONLY_LIMITER
           compRuntime[c.id] = ComponentRuntimeState(
             componentId = c.id,
             statusText = when {
-              faulted -> "NO GND SPIKE!"
+              senseShort -> "SNS SHORT!"
+              regOvervoltageIds.contains(c.id) -> "NO GND SPIKE!"
               !acIn -> "${c.regulatorType.shortLabel} NO AC"
               engineRpm <= 50f -> "${c.regulatorType.shortLabel} STBY"
               isAcLimiter -> "AC CLAMP 12.8V"
+              senseOpen -> "OPEN SNS ${"%.1f".format(outV)}V"
               else -> "${c.regulatorType.shortLabel} ${"%.1f".format(outV)}V"
             },
-            isEnergized = acIn && engineRpm > 50f && grounded,
+            isEnergized = acIn && engineRpm > 50f && grounded && !senseShort,
             voltage = if (isAcLimiter && acIn && engineRpm > 50f) min(12.8f, statorAcVoltage) else outV,
             currentAmps = if (!isAcLimiter && grounded && outV > 12.8f) netChargingAmps.coerceAtLeast(0f) else 0f,
             isFaulted = faulted,
-            faultMessage = if (faulted) "Connect GND to clamp voltage" else null,
+            faultMessage = when {
+              senseShort -> "Disconnect SNS+ from Chassis Ground"
+              regOvervoltageIds.contains(c.id) -> "Connect GND to clamp voltage"
+              senseOpen -> "Wire SNS+ to Key ACC +12V"
+              else -> null
+            },
           )
         }
         ComponentType.BATTERY_12V -> {
@@ -1633,9 +1719,32 @@ object MotorcycleCircuitSolver {
           val v = pinDcVoltage(c.id, "A")
           compRuntime[c.id] = ComponentRuntimeState(
             componentId = c.id,
-            statusText = if (v > 0f) "${"%.1f".format(v)}V BUS" else if (isGrounded(c.id, "A")) "0V GND BUS" else "SPLICE",
+            statusText = if (v > 0f) "${"%.1f".format(v)}V BUS" else if (isGrounded(c.id, "A")) "0V GND BUS" else "0.0V BUS",
             isEnergized = v > 0f || isGrounded(c.id, "A"),
             voltage = v,
+          )
+        }
+        ComponentType.TERMINAL_BLOCK -> {
+          val n = c.effectiveTerminalCount()
+          var maxV = 0f
+          var anyGnd = false
+          var activeChannels = 0
+          for (i in 1..n) {
+            val chV = pinDcVoltage(c.id, "T${i}_TOP")
+            val chGnd = isGrounded(c.id, "T${i}_TOP")
+            if (chV > maxV) maxV = chV
+            if (chGnd) anyGnd = true
+            if (chV > 0f || chGnd) activeChannels++
+          }
+          compRuntime[c.id] = ComponentRuntimeState(
+            componentId = c.id,
+            statusText = when {
+              maxV > 0f -> "${"%.1f".format(maxV)}V (${activeChannels}/${n} CH)"
+              anyGnd -> "0V GND (${activeChannels}/${n} CH)"
+              else -> "${n}x2 DUAL (0V)"
+            },
+            isEnergized = maxV > 0f || anyGnd,
+            voltage = maxV,
           )
         }
         ComponentType.NE555_DELAY_ON,
@@ -1905,14 +2014,17 @@ object MotorcycleCircuitSolver {
       }
       for (other in components) {
         when (other.type) {
-          ComponentType.GROUND_BUS -> {
-            link(pinKey(other.id, "GND"), pinKey(other.id, "GND_L"))
-            link(pinKey(other.id, "GND"), pinKey(other.id, "GND_R"))
-          }
+          ComponentType.GROUND_BUS -> Unit
           ComponentType.JUNCTION_NODE -> {
             link(pinKey(other.id, "A"), pinKey(other.id, "B"))
             link(pinKey(other.id, "A"), pinKey(other.id, "C"))
             link(pinKey(other.id, "A"), pinKey(other.id, "D"))
+          }
+          ComponentType.TERMINAL_BLOCK -> {
+            val n = other.effectiveTerminalCount()
+            for (i in 1..n) {
+              link(pinKey(other.id, "T${i}_TOP"), pinKey(other.id, "T${i}_BOT"))
+            }
           }
           ComponentType.MAIN_FUSE -> if (!other.fuseBlown) link(pinKey(other.id, "IN"), pinKey(other.id, "OUT"))
           ComponentType.RELAY_4PIN -> if (energizedRelayIds.contains(other.id)) link(pinKey(other.id, "COM_30"), pinKey(other.id, "NO_87"))
@@ -2030,14 +2142,17 @@ object MotorcycleCircuitSolver {
       }
       for (c in components) {
         when (c.type) {
-          ComponentType.GROUND_BUS -> {
-            edge(pinKey(c.id, "GND"), pinKey(c.id, "GND_L"), 0.02f)
-            edge(pinKey(c.id, "GND"), pinKey(c.id, "GND_R"), 0.02f)
-          }
+          ComponentType.GROUND_BUS -> Unit
           ComponentType.JUNCTION_NODE -> {
             edge(pinKey(c.id, "A"), pinKey(c.id, "B"), 0.02f)
             edge(pinKey(c.id, "A"), pinKey(c.id, "C"), 0.02f)
             edge(pinKey(c.id, "A"), pinKey(c.id, "D"), 0.02f)
+          }
+          ComponentType.TERMINAL_BLOCK -> {
+            val n = c.effectiveTerminalCount()
+            for (i in 1..n) {
+              edge(pinKey(c.id, "T${i}_TOP"), pinKey(c.id, "T${i}_BOT"), 0.01f)
+            }
           }
           ComponentType.MAIN_FUSE -> if (!c.fuseBlown) edge(pinKey(c.id, "IN"), pinKey(c.id, "OUT"), 0.05f)
           ComponentType.RELAY_4PIN -> {
@@ -2505,14 +2620,17 @@ object MotorcycleCircuitSolver {
       }
       for (other in components) {
         when (other.type) {
-          ComponentType.GROUND_BUS -> {
-            link(pinKey(other.id, "GND"), pinKey(other.id, "GND_L"))
-            link(pinKey(other.id, "GND"), pinKey(other.id, "GND_R"))
-          }
+          ComponentType.GROUND_BUS -> Unit
           ComponentType.JUNCTION_NODE -> {
             link(pinKey(other.id, "A"), pinKey(other.id, "B"))
             link(pinKey(other.id, "A"), pinKey(other.id, "C"))
             link(pinKey(other.id, "A"), pinKey(other.id, "D"))
+          }
+          ComponentType.TERMINAL_BLOCK -> {
+            val n = other.effectiveTerminalCount()
+            for (i in 1..n) {
+              link(pinKey(other.id, "T${i}_TOP"), pinKey(other.id, "T${i}_BOT"))
+            }
           }
           ComponentType.MAIN_FUSE -> if (!other.fuseBlown && !trippedFuseIds.contains(other.id)) {
             link(pinKey(other.id, "IN"), pinKey(other.id, "OUT"))

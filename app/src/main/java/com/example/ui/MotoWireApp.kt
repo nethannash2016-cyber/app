@@ -297,6 +297,8 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
         onSetMultimeterMode = viewModel::setMultimeterMode,
         onRenameComponent = viewModel::renameComponent,
         onSetComponentScale = viewModel::setComponentScale,
+        onSetComponentRotatedVertical = viewModel::setComponentRotatedVertical,
+        onSetTerminalCount = viewModel::setTerminalCount,
         onThrottleChange = viewModel::setThrottleRpm,
         onSetWireColor = { wc -> viewModel.setWireColorChoice(wc) },
         onSetWireGauge = { g -> viewModel.setWireGaugeChoice(g) },

@@ -544,6 +544,42 @@ class MotoWireViewModel(
     }
   }
 
+  fun setComponentRotatedVertical(componentId: String, vertical: Boolean) {
+    val current = _activeDocument.value.components.firstOrNull { it.id == componentId } ?: return
+    if (current.rotatedVertical == vertical) return
+    pushUndo()
+    _activeDocument.update { doc ->
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId) c.copy(rotatedVertical = vertical) else c
+        }
+      )
+    }
+  }
+
+  fun setTerminalCount(componentId: String, count: Int) {
+    val clamped = count.coerceIn(1, 10)
+    val current = _activeDocument.value.components.firstOrNull {
+      it.id == componentId && it.type == ComponentType.TERMINAL_BLOCK
+    } ?: return
+    if (current.effectiveTerminalCount() == clamped) return
+    pushUndo()
+    _activeDocument.update { doc ->
+      val updatedComp = current.copy(terminalCount = clamped)
+      val validPins = ComponentPinCatalog.pinsFor(updatedComp).map { it.id }.toSet()
+      doc.copy(
+        components = doc.components.map { c ->
+          if (c.id == componentId && c.type == ComponentType.TERMINAL_BLOCK) updatedComp else c
+        },
+        wires = doc.wires.filter { w ->
+          val fromValid = w.fromComponentId != componentId || w.fromPinId in validPins
+          val toValid = w.toComponentId != componentId || w.toPinId in validPins
+          fromValid && toValid
+        },
+      )
+    }
+  }
+
   fun moveComponent(id: String, deltaX: Float, deltaY: Float, snap: Boolean = false) {
     _activeDocument.update { doc ->
       val idsToMove: Set<String> = when {
@@ -597,8 +633,8 @@ class MotoWireViewModel(
       val ca = a.components[i]
       val cb = b.components[i]
       if (ca === cb) continue
-      if (ca.copy(x = 0f, y = 0f, iconScale = 1f, label = "") !=
-        cb.copy(x = 0f, y = 0f, iconScale = 1f, label = "")
+      if (ca.copy(x = 0f, y = 0f, iconScale = 1f, rotatedVertical = false, label = "", customMarking = "") !=
+        cb.copy(x = 0f, y = 0f, iconScale = 1f, rotatedVertical = false, label = "", customMarking = "")
       ) {
         return false
       }
@@ -744,11 +780,11 @@ class MotoWireViewModel(
     fun isMainBusOrCharging(type: ComponentType?, pinId: String): Boolean =
       type == ComponentType.BATTERY_12V ||
         type == ComponentType.MAIN_FUSE ||
-        type == ComponentType.REGULATOR_RECTIFIER ||
+        (type == ComponentType.REGULATOR_RECTIFIER && pinId != "IGN_SENSE") ||
         (type == ComponentType.STATOR_COIL && (pinId == "AC_OUT" || pinId == "AC_2" || pinId == "CHARGE"))
 
     fun isSignalOrSensor(type: ComponentType?, pinId: String): Boolean =
-      pinId in setOf("PICKUP", "EXCITER", "KILL", "CDI_KILL", "COIL_OUT", "SIG", "TRIG") ||
+      pinId in setOf("PICKUP", "EXCITER", "KILL", "CDI_KILL", "COIL_OUT", "SIG", "TRIG", "IGN_SENSE") ||
         type in setOf(
           ComponentType.NE555_DELAY_ON,
           ComponentType.NE555_DELAY_OFF,
@@ -904,7 +940,7 @@ class MotoWireViewModel(
             c.copy(
               fuseRatingAmps = ratingAmps,
               fuseBlown = false,
-              label = "${ratingAmps}A Fuse",
+              label = if (c.customMarking.isNotBlank()) c.customMarking else "${ratingAmps}A Fuse",
             )
           } else c
         }
@@ -959,12 +995,22 @@ class MotoWireViewModel(
   fun setRegulatorType(componentId: String, regType: RegulatorType) {
     pushUndo()
     _activeDocument.update { doc ->
+      val updatedComp = doc.components.firstOrNull { it.id == componentId && it.type == ComponentType.REGULATOR_RECTIFIER }
+        ?.copy(regulatorType = regType)
+      val validPins = updatedComp?.let { comp ->
+        ComponentPinCatalog.pinsFor(comp).map { it.id }.toSet()
+      } ?: emptySet()
       doc.copy(
         components = doc.components.map { c ->
           if (c.id == componentId && c.type == ComponentType.REGULATOR_RECTIFIER) {
             c.copy(regulatorType = regType)
           } else c
-        }
+        },
+        wires = if (updatedComp == null) doc.wires else doc.wires.filter { w ->
+          val fromValid = w.fromComponentId != componentId || w.fromPinId in validPins
+          val toValid = w.toComponentId != componentId || w.toPinId in validPins
+          fromValid && toValid
+        },
       )
     }
   }
@@ -1146,17 +1192,25 @@ class MotoWireViewModel(
     }
   }
 
-  fun renameComponent(componentId: String, newName: String) {
-    val trimmed = newName.trim()
-    if (trimmed.isEmpty()) return
+  fun setComponentCustomMarking(componentId: String, marking: String) {
+    val trimmed = marking.trim()
     pushUndo()
     _activeDocument.update { doc ->
       doc.copy(
         components = doc.components.map { c ->
-          if (c.id == componentId) c.copy(label = trimmed) else c
+          if (c.id == componentId) {
+            c.copy(
+              customMarking = trimmed,
+              label = trimmed.ifEmpty { c.type.displayName },
+            )
+          } else c
         }
       )
     }
+  }
+
+  fun renameComponent(componentId: String, newName: String) {
+    setComponentCustomMarking(componentId, newName)
   }
 
   // Global & Dynamic Rider Controls
