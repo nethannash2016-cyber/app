@@ -100,6 +100,7 @@ import com.example.model.StatorType
 import com.example.model.WireColor
 import com.example.model.WireGauge
 import com.example.sim.DiagnosticSeverity
+import com.example.sim.FuseBlownEvent
 import com.example.sim.SignalKind
 import com.example.sim.SimulationSnapshot
 import com.example.sim.WireHealthStatus
@@ -123,6 +124,7 @@ import kotlin.math.sin
 fun OscilloscopeAndControlsDock(
   document: HarnessDocument,
   snapshot: SimulationSnapshot,
+  fuseBlownLog: List<FuseBlownEvent> = emptyList(),
   animTimeProvider: () -> Float,
   displayRefreshHz: Float,
   selectedComponentId: String?,
@@ -441,21 +443,55 @@ fun OscilloscopeAndControlsDock(
           // Contextual Configuration Rows (Fuse rating, CDI type, Regulator type, Light LED/Bulb, Flasher type)
           when (selectedComp?.type) {
             ComponentType.MAIN_FUSE -> {
-              Row(
-                modifier = Modifier
-                  .fillMaxWidth()
-                  .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+              Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
               ) {
-                Text("RATING:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
-                listOf(5, 10, 15, 20, 30).forEach { amps ->
-                  SelectorOptionPill(
-                    label = "${amps}A",
-                    selected = selectedComp.fuseRatingAmps == amps,
-                    accent = SparkAmber,
-                    onClick = { onSetFuseRating(selectedComp.id, amps) },
-                  )
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                  horizontalArrangement = Arrangement.spacedBy(6.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                ) {
+                  Text("RATING:", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                  listOf(5, 10, 15, 20, 30).forEach { amps ->
+                    SelectorOptionPill(
+                      label = "${amps}A",
+                      selected = selectedComp.fuseRatingAmps == amps,
+                      accent = SparkAmber,
+                      onClick = { onSetFuseRating(selectedComp.id, amps) },
+                    )
+                  }
+                }
+                val lastTrip = fuseBlownLog.firstOrNull { it.fuseComponentId == selectedComp.id }
+                if (selectedComp.fuseBlown && lastTrip != null) {
+                  Column(
+                    modifier = Modifier
+                      .fillMaxWidth()
+                      .clip(RoundedCornerShape(8.dp))
+                      .background(FaultCrimson.copy(alpha = 0.14f))
+                      .border(1.dp, FaultCrimson.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                      .clickable { onOpenAnalysis() }
+                      .padding(horizontal = 8.dp, vertical = 5.dp)
+                      .testTag("selected_fuse_trip_reason"),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                  ) {
+                    Text(
+                      text = "BLOWN CAUSE: ${lastTrip.causeTitle}",
+                      style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                      color = FaultCrimson,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                      text = lastTrip.causeDetail,
+                      style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                      color = TextPrimary,
+                      maxLines = 2,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
                 }
               }
             }
@@ -983,15 +1019,16 @@ fun OscilloscopeAndControlsDock(
             )
           }
         }
-        val hasCriticalWire = remember(snapshot.wireAnalyses) {
-          snapshot.wireAnalyses.any {
+        val totalAuditAlerts = wireIssueCount + fuseBlownLog.size
+        val hasCriticalWire = remember(snapshot.wireAnalyses, fuseBlownLog) {
+          fuseBlownLog.isNotEmpty() || snapshot.wireAnalyses.any {
             it.runtime.healthStatus == WireHealthStatus.SHORT_CIRCUIT ||
               it.runtime.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL
           }
         }
         val analysisAccent = when {
           hasCriticalWire -> FaultCrimson
-          wireIssueCount > 0 -> SparkAmber
+          totalAuditAlerts > 0 -> SparkAmber
           else -> VoltCyan
         }
 
@@ -999,7 +1036,7 @@ fun OscilloscopeAndControlsDock(
           modifier = Modifier
             .height(36.dp)
             .clip(RoundedCornerShape(8.dp))
-            .background(analysisAccent.copy(alpha = if (wireIssueCount > 0) 0.22f else 0.14f))
+            .background(analysisAccent.copy(alpha = if (totalAuditAlerts > 0) 0.22f else 0.14f))
             .border(1.dp, analysisAccent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
             .clickable { onOpenAnalysis() }
             .padding(horizontal = 8.dp)
@@ -1017,7 +1054,7 @@ fun OscilloscopeAndControlsDock(
               modifier = Modifier.size(16.dp),
             )
             Text(
-              text = if (wireIssueCount > 0) "$wireIssueCount" else "AUDIT",
+              text = if (totalAuditAlerts > 0) "$totalAuditAlerts" else "AUDIT",
               style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.ExtraBold),
               color = analysisAccent,
             )

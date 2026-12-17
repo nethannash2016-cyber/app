@@ -101,12 +101,27 @@ private data class WireHandleDragState(
   val currentY: Float,
 )
 
+private data class AlignmentGuide(
+  val isVertical: Boolean,
+  val coord: Float,
+  val spanStart: Float,
+  val spanEnd: Float,
+  val isPinMatch: Boolean,
+)
+
+private data class SmartSnapResult(
+  val dxDp: Float,
+  val dyDp: Float,
+  val guides: List<AlignmentGuide>,
+)
+
 private data class ActiveComponentMoveDrag(
   val primaryComponentId: String,
   val movingIds: Set<String>,
   val anchorComponents: List<PlacedComponent>,
   val deltaXDp: Float = 0f,
   val deltaYDp: Float = 0f,
+  val guides: List<AlignmentGuide> = emptyList(),
   val committed: Boolean = false,
 )
 
@@ -307,7 +322,21 @@ fun SchematicCanvas(
       val pxPerDp = density.density * zoomScale
 
       val minorStep = 20f * pxPerDp
+      val subStep = 10f * pxPerDp
       val majorStep = 100f * pxPerDp
+      if (subStep >= 10f) {
+        val subColor = BlueprintGridMinor.copy(alpha = 0.35f)
+        var sx = ((panOffset.x % subStep) + subStep) % subStep
+        while (sx < size.width) {
+          drawLine(subColor, Offset(sx, 0f), Offset(sx, size.height), strokeWidth = 0.6f)
+          sx += subStep
+        }
+        var sy = ((panOffset.y % subStep) + subStep) % subStep
+        while (sy < size.height) {
+          drawLine(subColor, Offset(0f, sy), Offset(size.width, sy), strokeWidth = 0.6f)
+          sy += subStep
+        }
+      }
       if (minorStep > 6f) {
         var gx = ((panOffset.x % minorStep) + minorStep) % minorStep
         while (gx < size.width) {
@@ -322,13 +351,29 @@ fun SchematicCanvas(
       }
       var mx = ((panOffset.x % majorStep) + majorStep) % majorStep
       while (mx < size.width) {
-        drawLine(BlueprintGridMajor, Offset(mx, 0f), Offset(mx, size.height), strokeWidth = 1.4f)
+        drawLine(BlueprintGridMajor, Offset(mx, 0f), Offset(mx, size.height), strokeWidth = 1.5f)
         mx += majorStep
       }
       var my = ((panOffset.y % majorStep) + majorStep) % majorStep
       while (my < size.height) {
-        drawLine(BlueprintGridMajor, Offset(0f, my), Offset(size.width, my), strokeWidth = 1.4f)
+        drawLine(BlueprintGridMajor, Offset(0f, my), Offset(size.width, my), strokeWidth = 1.5f)
         my += majorStep
+      }
+      // Subtle anchor dots at 100dp major intersections for crisp spatial alignment cues
+      if (majorStep >= 40f) {
+        var ix = ((panOffset.x % majorStep) + majorStep) % majorStep
+        while (ix < size.width) {
+          var iy = ((panOffset.y % majorStep) + majorStep) % majorStep
+          while (iy < size.height) {
+            drawCircle(
+              color = VoltCyan.copy(alpha = 0.28f),
+              radius = (1.8f * zoomScale).coerceIn(1.2f, 2.8f),
+              center = Offset(ix, iy),
+            )
+            iy += majorStep
+          }
+          ix += majorStep
+        }
       }
 
       val activeDrag = activeMoveDragState.value
@@ -394,12 +439,26 @@ fun SchematicCanvas(
 
       val hasAnimatedOverlay = snapshot.wireStates.values.any {
         (it.energized && it.currentAmps > 0.05f) ||
+          it.healthStatus == WireHealthStatus.WARM ||
           it.healthStatus == WireHealthStatus.RUNNING_HOT ||
           it.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL ||
           it.healthStatus == WireHealthStatus.SHORT_CIRCUIT
       }
       val animTimeSec = if (hasAnimatedOverlay) animTimeProvider() else 0f
-      val thermalPulse = (0.5f + 0.5f * sin(2.0 * PI * 2.2 * animTimeSec)).toFloat()
+      val thermalPulse = (0.5f + 0.5f * sin(2.0 * PI * 2.4 * animTimeSec)).toFloat()
+      val fastThermalPulse = (0.5f + 0.5f * sin(2.0 * PI * 4.5 * animTimeSec)).toFloat()
+      val hotShimmerEffect = if (hasAnimatedOverlay) {
+        PathEffect.dashPathEffect(
+          intervals = floatArrayOf(12f * zoomScale, 10f * zoomScale),
+          phase = -(animTimeSec * 48f * zoomScale),
+        )
+      } else null
+      val criticalShimmerEffect = if (hasAnimatedOverlay) {
+        PathEffect.dashPathEffect(
+          intervals = floatArrayOf(14f * zoomScale, 8f * zoomScale),
+          phase = -(animTimeSec * 82f * zoomScale),
+        )
+      } else null
 
       val (resolvedWires, crossingsByWireIdx) = if (isActiveDrag && (dragDx != 0f || dragDy != 0f)) {
         val dragPolyMap = resolveWirePolylinesDuringDrag(
@@ -509,15 +568,43 @@ fun SchematicCanvas(
           WireHealthStatus.SHORT_CIRCUIT, WireHealthStatus.OVERLOAD_CRITICAL -> {
             drawPath(
               path = wirePath,
-              color = FaultCrimson.copy(alpha = 0.35f + 0.35f * thermalPulse),
-              style = Stroke(width = (10.5f * gaugeScale) * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
+              color = FaultCrimson.copy(alpha = 0.28f + 0.45f * fastThermalPulse),
+              style = Stroke(
+                width = ((13.5f + 3.5f * fastThermalPulse) * gaugeScale) * zoomScale,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+              ),
+            )
+            drawPath(
+              path = wirePath,
+              color = Color(0xFFF97316).copy(alpha = 0.35f + 0.35f * thermalPulse),
+              style = Stroke(
+                width = (8.5f * gaugeScale) * zoomScale,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+              ),
             )
           }
           WireHealthStatus.RUNNING_HOT -> {
             drawPath(
               path = wirePath,
-              color = Color(0xFFF97316).copy(alpha = 0.32f + 0.28f * thermalPulse),
-              style = Stroke(width = (9.5f * gaugeScale) * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
+              color = Color(0xFFF97316).copy(alpha = 0.28f + 0.36f * thermalPulse),
+              style = Stroke(
+                width = ((10.5f + 2.5f * thermalPulse) * gaugeScale) * zoomScale,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+              ),
+            )
+          }
+          WireHealthStatus.WARM -> {
+            drawPath(
+              path = wirePath,
+              color = SparkAmber.copy(alpha = 0.20f + 0.14f * thermalPulse),
+              style = Stroke(
+                width = (8.2f * gaugeScale) * zoomScale,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+              ),
             )
           }
           WireHealthStatus.WIRING_ISSUE -> {
@@ -538,13 +625,40 @@ fun SchematicCanvas(
 
         drawPath(
           path = wirePath,
-          color = if (wState?.isFaultShort == true || wState?.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL) {
-            FaultCrimson
-          } else {
-            baseWireColor.copy(alpha = if (wState?.energized == true) 1f else 0.75f)
+          color = when {
+            wState?.isFaultShort == true || wState?.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL -> FaultCrimson
+            wState?.healthStatus == WireHealthStatus.RUNNING_HOT -> Color(0xFFFB923C)
+            else -> baseWireColor.copy(alpha = if (wState?.energized == true) 1f else 0.75f)
           },
           style = Stroke(width = 3.2f * gaugeScale * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
+
+        // Sliding thermal surge dashes on hot / overloaded wires
+        when (wState?.healthStatus) {
+          WireHealthStatus.SHORT_CIRCUIT, WireHealthStatus.OVERLOAD_CRITICAL -> {
+            drawPath(
+              path = wirePath,
+              color = Color(0xFFFDE047).copy(alpha = 0.68f + 0.27f * fastThermalPulse),
+              style = Stroke(
+                width = 2.4f * gaugeScale * zoomScale,
+                cap = StrokeCap.Round,
+                pathEffect = criticalShimmerEffect,
+              ),
+            )
+          }
+          WireHealthStatus.RUNNING_HOT -> {
+            drawPath(
+              path = wirePath,
+              color = Color(0xFFFBBF24).copy(alpha = 0.55f + 0.30f * thermalPulse),
+              style = Stroke(
+                width = 2.0f * gaugeScale * zoomScale,
+                cap = StrokeCap.Round,
+                pathEffect = hotShimmerEffect,
+              ),
+            )
+          }
+          else -> Unit
+        }
 
         w.wireColor.stripeHex?.let { stripe ->
           drawPath(
@@ -594,15 +708,30 @@ fun SchematicCanvas(
           WireHealthStatus.SHORT_CIRCUIT, WireHealthStatus.OVERLOAD_CRITICAL -> {
             drawPath(
               path = ov.path,
-              color = FaultCrimson.copy(alpha = 0.35f + 0.35f * thermalPulse),
-              style = Stroke(width = (10.5f * ov.gaugeScale) * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
+              color = FaultCrimson.copy(alpha = 0.28f + 0.45f * fastThermalPulse),
+              style = Stroke(
+                width = ((13.5f + 3.5f * fastThermalPulse) * ov.gaugeScale) * zoomScale,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+              ),
             )
           }
           WireHealthStatus.RUNNING_HOT -> {
             drawPath(
               path = ov.path,
-              color = Color(0xFFF97316).copy(alpha = 0.32f + 0.28f * thermalPulse),
-              style = Stroke(width = (9.5f * ov.gaugeScale) * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
+              color = Color(0xFFF97316).copy(alpha = 0.28f + 0.36f * thermalPulse),
+              style = Stroke(
+                width = ((10.5f + 2.5f * thermalPulse) * ov.gaugeScale) * zoomScale,
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+              ),
+            )
+          }
+          WireHealthStatus.WARM -> {
+            drawPath(
+              path = ov.path,
+              color = SparkAmber.copy(alpha = 0.20f + 0.14f * thermalPulse),
+              style = Stroke(width = (8.2f * ov.gaugeScale) * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
             )
           }
           WireHealthStatus.WIRING_ISSUE -> {
@@ -622,13 +751,38 @@ fun SchematicCanvas(
         }
         drawPath(
           path = ov.path,
-          color = if (ov.wireState?.isFaultShort == true || ov.wireState?.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL) {
-            FaultCrimson
-          } else {
-            ov.baseColor.copy(alpha = if (ov.wireState?.energized == true) 1f else 0.75f)
+          color = when {
+            ov.wireState?.isFaultShort == true || ov.wireState?.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL -> FaultCrimson
+            ov.wireState?.healthStatus == WireHealthStatus.RUNNING_HOT -> Color(0xFFFB923C)
+            else -> ov.baseColor.copy(alpha = if (ov.wireState?.energized == true) 1f else 0.75f)
           },
           style = Stroke(width = 3.2f * ov.gaugeScale * zoomScale, cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
+        when (ov.wireState?.healthStatus) {
+          WireHealthStatus.SHORT_CIRCUIT, WireHealthStatus.OVERLOAD_CRITICAL -> {
+            drawPath(
+              path = ov.path,
+              color = Color(0xFFFDE047).copy(alpha = 0.68f + 0.27f * fastThermalPulse),
+              style = Stroke(
+                width = 2.4f * ov.gaugeScale * zoomScale,
+                cap = StrokeCap.Round,
+                pathEffect = criticalShimmerEffect,
+              ),
+            )
+          }
+          WireHealthStatus.RUNNING_HOT -> {
+            drawPath(
+              path = ov.path,
+              color = Color(0xFFFBBF24).copy(alpha = 0.55f + 0.30f * thermalPulse),
+              style = Stroke(
+                width = 2.0f * ov.gaugeScale * zoomScale,
+                cap = StrokeCap.Round,
+                pathEffect = hotShimmerEffect,
+              ),
+            )
+          }
+          else -> Unit
+        }
         ov.wire.wireColor.stripeHex?.let { stripe ->
           drawPath(
             path = ov.path,
@@ -641,23 +795,33 @@ fun SchematicCanvas(
         }
       }
 
-      // Pass 3: Animated current beads
+      // Pass 3: Animated current beads & thermal overload pulse markers
       for ((w, worldPts) in resolvedWires) {
         val wState = snapshot.wireStates[w.id] ?: continue
-        if (!wState.energized || wState.currentAmps <= 0.05f) continue
+        val isThermalAlert = wState.healthStatus == WireHealthStatus.SHORT_CIRCUIT ||
+          wState.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL ||
+          wState.healthStatus == WireHealthStatus.RUNNING_HOT
+        if ((!wState.energized || wState.currentAmps <= 0.05f) && !isThermalAlert) continue
         val screenPts = worldPts.map { pt ->
           Offset(panOffset.x + pt.x * pxPerDp, panOffset.y + pt.y * pxPerDp)
         }
-        val glowColor = when (wState.signalKind) {
-          SignalKind.FAULT_SHORT -> FaultCrimson
-          SignalKind.HV_CDI_PULSE -> CdiViolet
-          SignalKind.AC_STATOR -> VoltCyan
-          SignalKind.PULSED_FLASHER -> SparkAmberGlow
-          SignalKind.DC_POWER -> SparkAmber
-          SignalKind.GROUND -> GroundEmerald
+        val glowColor = when {
+          wState.healthStatus == WireHealthStatus.SHORT_CIRCUIT || wState.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL -> FaultCrimson
+          wState.healthStatus == WireHealthStatus.RUNNING_HOT -> Color(0xFFF97316)
+          wState.signalKind == SignalKind.FAULT_SHORT -> FaultCrimson
+          wState.signalKind == SignalKind.HV_CDI_PULSE -> CdiViolet
+          wState.signalKind == SignalKind.AC_STATOR -> VoltCyan
+          wState.signalKind == SignalKind.PULSED_FLASHER -> SparkAmberGlow
+          wState.signalKind == SignalKind.DC_POWER -> SparkAmber
+          wState.signalKind == SignalKind.GROUND -> GroundEmerald
           else -> Color(w.wireColor.hex)
         }
-        val speed = (0.35f + wState.currentAmps * 0.08f).coerceAtMost(1.8f)
+        val baseSpeed = (0.35f + wState.currentAmps * 0.08f).coerceAtMost(1.8f)
+        val speed = when (wState.healthStatus) {
+          WireHealthStatus.SHORT_CIRCUIT, WireHealthStatus.OVERLOAD_CRITICAL -> maxOf(baseSpeed, 1.55f)
+          WireHealthStatus.RUNNING_HOT -> maxOf(baseSpeed, 1.05f)
+          else -> baseSpeed
+        }
         val rawPhase = (animTimeSec * speed) % 1f
         val phase = if (wState.flowReversed) 1f - rawPhase else rawPhase
 
@@ -669,9 +833,8 @@ fun SchematicCanvas(
           totalLen += l
         }
         if (totalLen > 0.001f) {
-          for (bead in 0 until 3) {
-            val t = (phase + bead / 3f) % 1f
-            var rem = t * totalLen
+          fun pointAlongPath(targetDist: Float): Offset {
+            var rem = targetDist
             var dotPos = screenPts.last()
             for (i in segLens.indices) {
               val segL = segLens[i]
@@ -685,8 +848,83 @@ fun SchematicCanvas(
               }
               rem -= segL
             }
-            drawCircle(color = Color.White, radius = 3.4f * zoomScale, center = dotPos)
-            drawCircle(color = glowColor, radius = 5.4f * zoomScale, center = dotPos, alpha = 0.55f)
+            return dotPos
+          }
+
+          val beadCount = when (wState.healthStatus) {
+            WireHealthStatus.SHORT_CIRCUIT, WireHealthStatus.OVERLOAD_CRITICAL -> 5
+            WireHealthStatus.RUNNING_HOT -> 4
+            else -> 3
+          }
+          val beadRadius = when (wState.healthStatus) {
+            WireHealthStatus.SHORT_CIRCUIT, WireHealthStatus.OVERLOAD_CRITICAL -> 4.1f * zoomScale
+            WireHealthStatus.RUNNING_HOT -> 3.8f * zoomScale
+            else -> 3.4f * zoomScale
+          }
+          for (bead in 0 until beadCount) {
+            val t = (phase + bead / beadCount.toFloat()) % 1f
+            val dotPos = pointAlongPath(t * totalLen)
+            drawCircle(
+              color = if (wState.healthStatus == WireHealthStatus.OVERLOAD_CRITICAL || wState.healthStatus == WireHealthStatus.SHORT_CIRCUIT) {
+                Color(0xFFFEF08A)
+              } else {
+                Color.White
+              },
+              radius = beadRadius,
+              center = dotPos,
+            )
+            drawCircle(color = glowColor, radius = beadRadius * 1.75f, center = dotPos, alpha = 0.60f)
+          }
+
+          if (isThermalAlert && totalLen >= 28f * zoomScale) {
+            val midPos = pointAlongPath(totalLen * 0.5f)
+            val pulseWave = if (wState.healthStatus == WireHealthStatus.RUNNING_HOT) thermalPulse else fastThermalPulse
+            val ringRadius = (5.5f + 5.5f * pulseWave) * zoomScale
+            drawCircle(
+              color = glowColor.copy(alpha = 0.80f - 0.55f * pulseWave),
+              radius = ringRadius,
+              center = midPos,
+              style = Stroke(width = 2.0f * zoomScale),
+            )
+            drawCircle(
+              color = glowColor.copy(alpha = 0.35f),
+              radius = 4.5f * zoomScale,
+              center = midPos,
+            )
+          }
+        }
+      }
+
+      // Live Smart Alignment Guides while dragging components
+      if (isActiveDrag && activeDrag!!.guides.isNotEmpty()) {
+        for (guide in activeDrag.guides) {
+          val guideColor = if (guide.isPinMatch) VoltCyan else SparkAmberGlow
+          if (guide.isVertical) {
+            val sx = panOffset.x + guide.coord * pxPerDp
+            val sy0 = panOffset.y + (guide.spanStart - 22f) * pxPerDp
+            val sy1 = panOffset.y + (guide.spanEnd + 22f) * pxPerDp
+            drawLine(
+              color = guideColor.copy(alpha = 0.88f),
+              start = Offset(sx, sy0),
+              end = Offset(sx, sy1),
+              strokeWidth = (if (guide.isPinMatch) 2.2f else 1.6f) * zoomScale,
+              pathEffect = previewDashEffect,
+            )
+            drawCircle(color = guideColor, radius = 3.5f * zoomScale, center = Offset(sx, panOffset.y + guide.spanStart * pxPerDp))
+            drawCircle(color = guideColor, radius = 3.5f * zoomScale, center = Offset(sx, panOffset.y + guide.spanEnd * pxPerDp))
+          } else {
+            val sy = panOffset.y + guide.coord * pxPerDp
+            val sx0 = panOffset.x + (guide.spanStart - 22f) * pxPerDp
+            val sx1 = panOffset.x + (guide.spanEnd + 22f) * pxPerDp
+            drawLine(
+              color = guideColor.copy(alpha = 0.88f),
+              start = Offset(sx0, sy),
+              end = Offset(sx1, sy),
+              strokeWidth = (if (guide.isPinMatch) 2.2f else 1.6f) * zoomScale,
+              pathEffect = previewDashEffect,
+            )
+            drawCircle(color = guideColor, radius = 3.5f * zoomScale, center = Offset(panOffset.x + guide.spanStart * pxPerDp, sy))
+            drawCircle(color = guideColor, radius = 3.5f * zoomScale, center = Offset(panOffset.x + guide.spanEnd * pxPerDp, sy))
           }
         }
       }
@@ -838,35 +1076,43 @@ fun SchematicCanvas(
                   }
                 }
               }
+              val snapResult = computeSmartMoveSnap(
+                primaryComp = comp,
+                movingIds = movingIds,
+                allComponents = currentDoc.components,
+                rawDxDp = dxDp,
+                rawDyDp = dyDp,
+                snapToGridOnMiss = end,
+              )
+              val effDx = snapResult.dxDp
+              val effDy = snapResult.dyDp
               if (!end) {
                 activeMoveDragState.value = ActiveComponentMoveDrag(
                   primaryComponentId = comp.id,
                   movingIds = movingIds,
                   anchorComponents = currentDoc.components,
-                  deltaXDp = dxDp,
-                  deltaYDp = dyDp,
+                  deltaXDp = effDx,
+                  deltaYDp = effDy,
+                  guides = snapResult.guides,
                   committed = false,
                 )
               } else {
-                val willChangeDoc = (dxDp != 0f || dyDp != 0f) && currentDoc.components.any { c ->
+                val willChangeDoc = (effDx != 0f || effDy != 0f) && currentDoc.components.any { c ->
                   if (c.id !in movingIds) false
-                  else {
-                    val sx = ((c.x + dxDp) / 20f).roundToInt() * 20f
-                    val sy = ((c.y + dyDp) / 20f).roundToInt() * 20f
-                    sx != c.x || sy != c.y
-                  }
+                  else (c.x + effDx) != c.x || (c.y + effDy) != c.y
                 }
                 if (willChangeDoc) {
                   activeMoveDragState.value = ActiveComponentMoveDrag(
                     primaryComponentId = comp.id,
                     movingIds = movingIds,
                     anchorComponents = currentDoc.components,
-                    deltaXDp = dxDp,
-                    deltaYDp = dyDp,
+                    deltaXDp = effDx,
+                    deltaYDp = effDy,
+                    guides = emptyList(),
                     committed = true,
                   )
                   onTransformStart()
-                  onMoveComponent(comp.id, dxDp, dyDp, true)
+                  onMoveComponent(comp.id, effDx, effDy, false)
                 } else {
                   activeMoveDragState.value = null
                 }
@@ -1264,6 +1510,140 @@ private fun WireRouteHandle(
       )
     }
   }
+}
+
+private fun computeSmartMoveSnap(
+  primaryComp: PlacedComponent,
+  movingIds: Set<String>,
+  allComponents: List<PlacedComponent>,
+  rawDxDp: Float,
+  rawDyDp: Float,
+  snapToGridOnMiss: Boolean,
+): SmartSnapResult {
+  if (rawDxDp == 0f && rawDyDp == 0f) {
+    return SmartSnapResult(0f, 0f, emptyList())
+  }
+  val w = primaryComp.scaledWidthDp()
+  val h = primaryComp.scaledHeightDp()
+  val rawX = primaryComp.x + rawDxDp
+  val rawY = primaryComp.y + rawDyDp
+
+  val primaryPins = ComponentPinCatalog.pinsFor(primaryComp).map { p ->
+    val (px, py) = ComponentPinCatalog.pinOffset(primaryComp, p.id)
+    (px - primaryComp.x) to (py - primaryComp.y)
+  }
+  val neighbors = allComponents.filter { it.id !in movingIds }
+
+  var bestXShift: Float? = null
+  var bestXScore = Float.MAX_VALUE
+  var bestXGuide: AlignmentGuide? = null
+
+  var bestYShift: Float? = null
+  var bestYScore = Float.MAX_VALUE
+  var bestYGuide: AlignmentGuide? = null
+
+  val pinTol = 8.5f
+  val edgeTol = 7.0f
+
+  for (other in neighbors) {
+    val ow = other.scaledWidthDp()
+    val oh = other.scaledHeightDp()
+    val otherPins = ComponentPinCatalog.pinsFor(other).map { p ->
+      ComponentPinCatalog.pinOffset(other, p.id)
+    }
+
+    // 1. Pin-to-pin alignment (highest priority so connecting wires become dead straight)
+    for ((lx, ly) in primaryPins) {
+      val curPx = rawX + lx
+      val curPy = rawY + ly
+      for ((ox, oy) in otherPins) {
+        val dx = ox - curPx
+        val absDx = abs(dx)
+        if (absDx <= pinTol && absDx < bestXScore) {
+          bestXScore = absDx
+          bestXShift = dx
+          bestXGuide = AlignmentGuide(
+            isVertical = true,
+            coord = ox,
+            spanStart = min(curPy, oy),
+            spanEnd = max(curPy, oy),
+            isPinMatch = true,
+          )
+        }
+        val dy = oy - curPy
+        val absDy = abs(dy)
+        if (absDy <= pinTol && absDy < bestYScore) {
+          bestYScore = absDy
+          bestYShift = dy
+          bestYGuide = AlignmentGuide(
+            isVertical = false,
+            coord = oy,
+            spanStart = min(curPx, ox),
+            spanEnd = max(curPx, ox),
+            isPinMatch = true,
+          )
+        }
+      }
+    }
+
+    // 2. Component edge & center alignment
+    val myXs = floatArrayOf(rawX, rawX + w * 0.5f, rawX + w)
+    val otherXs = floatArrayOf(other.x, other.x + ow * 0.5f, other.x + ow)
+    for (mx in myXs) {
+      for (ox in otherXs) {
+        val dx = ox - mx
+        val score = abs(dx) + 1.5f // Slight tie-break preference for pin alignment over edge alignment
+        if (abs(dx) <= edgeTol && score < bestXScore) {
+          bestXScore = score
+          bestXShift = dx
+          bestXGuide = AlignmentGuide(
+            isVertical = true,
+            coord = ox,
+            spanStart = min(rawY, other.y),
+            spanEnd = max(rawY + h, other.y + oh),
+            isPinMatch = false,
+          )
+        }
+      }
+    }
+
+    val myYs = floatArrayOf(rawY, rawY + h * 0.5f, rawY + h)
+    val otherYs = floatArrayOf(other.y, other.y + oh * 0.5f, other.y + oh)
+    for (my in myYs) {
+      for (oy in otherYs) {
+        val dy = oy - my
+        val score = abs(dy) + 1.5f
+        if (abs(dy) <= edgeTol && score < bestYScore) {
+          bestYScore = score
+          bestYShift = dy
+          bestYGuide = AlignmentGuide(
+            isVertical = false,
+            coord = oy,
+            spanStart = min(rawX, other.x),
+            spanEnd = max(rawX + w, other.x + ow),
+            isPinMatch = false,
+          )
+        }
+      }
+    }
+  }
+
+  val finalDx = when {
+    bestXShift != null -> rawDxDp + bestXShift
+    snapToGridOnMiss -> ((rawX / 10f).roundToInt() * 10f) - primaryComp.x
+    else -> rawDxDp
+  }
+  val finalDy = when {
+    bestYShift != null -> rawDyDp + bestYShift
+    snapToGridOnMiss -> ((rawY / 10f).roundToInt() * 10f) - primaryComp.y
+    else -> rawDyDp
+  }
+
+  val guides = buildList {
+    bestXGuide?.let { add(it) }
+    bestYGuide?.let { add(it) }
+  }
+  return SmartSnapResult(dxDp = finalDx, dyDp = finalDy, guides = guides)
 }
 
 private fun distPointToSegment(px: Float, py: Float, x1: Float, y1: Float, x2: Float, y2: Float): Float {

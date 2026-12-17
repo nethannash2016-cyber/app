@@ -54,6 +54,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.model.WireGauge
+import com.example.sim.FuseBlownEvent
+import com.example.sim.FuseTripReason
 import com.example.sim.SimulationSnapshot
 import com.example.sim.WireAnalysisEntry
 import com.example.sim.WireHealthStatus
@@ -70,8 +72,9 @@ import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VoltCyan
 
 private enum class AnalysisFilter(val label: String) {
-  ALL("All"),
+  ALL("All Wires"),
   ALERTS("Hot & Issues"),
+  FUSE_LOG("Fuse Log"),
   HEALTHY("Healthy"),
 }
 
@@ -79,12 +82,16 @@ private enum class AnalysisFilter(val label: String) {
 @Composable
 fun WiringAnalysisSheet(
   snapshot: SimulationSnapshot,
+  fuseBlownLog: List<FuseBlownEvent> = emptyList(),
+  onClearFuseLog: () -> Unit = {},
   onDismiss: () -> Unit,
   onChangeWireGauge: (String, WireGauge) -> Unit,
   onInspectWire: (String) -> Unit,
 ) {
   val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-  var selectedFilter by remember { mutableStateOf(AnalysisFilter.ALL) }
+  var selectedFilter by remember {
+    mutableStateOf(if (fuseBlownLog.isNotEmpty() && snapshot.wireAnalyses.isEmpty()) AnalysisFilter.FUSE_LOG else AnalysisFilter.ALL)
+  }
 
   val analyses = snapshot.wireAnalyses
   val criticalOrHotCount = analyses.count {
@@ -113,6 +120,7 @@ fun WiringAnalysisSheet(
       AnalysisFilter.HEALTHY -> analyses.filter {
         it.runtime.healthStatus in setOf(WireHealthStatus.WARM, WireHealthStatus.OK, WireHealthStatus.IDLE)
       }
+      AnalysisFilter.FUSE_LOG -> emptyList()
     }
   }
 
@@ -160,15 +168,15 @@ fun WiringAnalysisSheet(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         SummaryStatBox(
-          title = "HOT / OVERLOAD",
+          title = "HOT / OVER",
           value = "$criticalOrHotCount",
           accent = if (criticalOrHotCount > 0) FaultCrimson else GroundEmerald,
           modifier = Modifier.weight(1f),
         )
         SummaryStatBox(
-          title = "ISSUES",
-          value = "$issueCount",
-          accent = if (issueCount > 0) SparkAmber else GroundEmerald,
+          title = "FUSE TRIPS",
+          value = "${fuseBlownLog.size}",
+          accent = if (fuseBlownLog.isNotEmpty()) FaultCrimson else GroundEmerald,
           modifier = Modifier.weight(1f),
         )
         SummaryStatBox(
@@ -191,18 +199,22 @@ fun WiringAnalysisSheet(
 
       // Filter Chips
       Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+          .fillMaxWidth()
+          .horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
         AnalysisFilter.entries.forEach { filter ->
           val count = when (filter) {
             AnalysisFilter.ALL -> analyses.size
             AnalysisFilter.ALERTS -> alertCount
+            AnalysisFilter.FUSE_LOG -> fuseBlownLog.size
             AnalysisFilter.HEALTHY -> healthyCount
           }
           val selected = selectedFilter == filter
           val accent = when (filter) {
             AnalysisFilter.ALERTS -> if (alertCount > 0) FaultCrimson else SparkAmber
+            AnalysisFilter.FUSE_LOG -> if (fuseBlownLog.isNotEmpty()) FaultCrimson else SparkAmberGlow
             AnalysisFilter.HEALTHY -> GroundEmerald
             AnalysisFilter.ALL -> VoltCyan
           }
@@ -224,8 +236,72 @@ fun WiringAnalysisSheet(
         }
       }
 
-      // Wire Analysis Cards
-      if (filteredList.isEmpty()) {
+      // Content: Fuse Log Tab vs Wire Analysis List
+      if (selectedFilter == AnalysisFilter.FUSE_LOG) {
+        if (fuseBlownLog.isEmpty()) {
+          Surface(
+            color = BlueprintSurfaceElevated,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+              .fillMaxWidth()
+              .border(1.dp, BlueprintBorder, RoundedCornerShape(12.dp)),
+          ) {
+            Column(
+              modifier = Modifier.padding(20.dp),
+              horizontalAlignment = Alignment.CenterHorizontally,
+              verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                tint = GroundEmerald,
+                modifier = Modifier.size(28.dp),
+              )
+              Text(
+                text = "No fuse trips recorded",
+                style = MaterialTheme.typography.titleSmall,
+                color = TextPrimary,
+              )
+              Text(
+                text = "Whenever a fuse blows due to a dead short or branch overload, the exact culprit path and current draw are logged here.",
+                style = MaterialTheme.typography.bodySmall,
+                color = TextSecondary,
+              )
+            }
+          }
+        } else {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+          ) {
+            Text(
+              text = "Recent Fuse Blown Events (${fuseBlownLog.size})",
+              style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+              color = FaultCrimson,
+            )
+            Text(
+              text = "Clear Log",
+              style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+              color = VoltCyan,
+              modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { onClearFuseLog() }
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .testTag("clear_fuse_log_button"),
+            )
+          }
+          LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+            contentPadding = PaddingValues(bottom = 12.dp),
+          ) {
+            items(fuseBlownLog, key = { it.id }) { event ->
+              FuseBlownEventCard(event = event)
+            }
+          }
+        }
+      } else if (filteredList.isEmpty()) {
         Surface(
           color = BlueprintSurfaceElevated,
           shape = RoundedCornerShape(12.dp),
@@ -262,6 +338,11 @@ fun WiringAnalysisSheet(
           verticalArrangement = Arrangement.spacedBy(8.dp),
           contentPadding = PaddingValues(bottom = 12.dp),
         ) {
+          if (selectedFilter == AnalysisFilter.ALL && fuseBlownLog.isNotEmpty()) {
+            item(key = "latest_fuse_banner") {
+              FuseBlownEventCard(event = fuseBlownLog.first())
+            }
+          }
           items(filteredList, key = { it.wire.id }) { entry ->
             WireAnalysisCard(
               entry = entry,
@@ -271,6 +352,82 @@ fun WiringAnalysisSheet(
           }
         }
       }
+    }
+  }
+}
+
+@Composable
+private fun FuseBlownEventCard(event: FuseBlownEvent) {
+  val accent = if (event.reason == FuseTripReason.DEAD_SHORT) FaultCrimson else Color(0xFFF97316)
+  Column(
+    modifier = Modifier
+      .fillMaxWidth()
+      .clip(RoundedCornerShape(12.dp))
+      .background(accent.copy(alpha = 0.12f))
+      .border(1.2.dp, accent.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+      .padding(10.dp)
+      .testTag("fuse_log_${event.id}"),
+    verticalArrangement = Arrangement.spacedBy(5.dp),
+  ) {
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      verticalAlignment = Alignment.CenterVertically,
+      horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        modifier = Modifier.weight(1f),
+      ) {
+        Icon(Icons.Rounded.LocalFireDepartment, contentDescription = null, tint = accent, modifier = Modifier.size(16.dp))
+        Text(
+          text = event.causeTitle,
+          style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.ExtraBold),
+          color = accent,
+          maxLines = 2,
+          overflow = TextOverflow.Ellipsis,
+        )
+      }
+      Box(
+        modifier = Modifier
+          .clip(RoundedCornerShape(6.dp))
+          .background(accent.copy(alpha = 0.22f))
+          .padding(horizontal = 6.dp, vertical = 2.dp),
+      ) {
+        Text(
+          text = if (event.reason == FuseTripReason.DEAD_SHORT) "SHORT" else "${"%.1f".format(event.peakAmps)}A",
+          style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.ExtraBold),
+          color = Color.White,
+        )
+      }
+    }
+    Text(
+      text = event.causeDetail,
+      style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+      color = TextPrimary,
+    )
+    if (event.culpritComponents.isNotEmpty()) {
+      Text(
+        text = (if (event.reason == FuseTripReason.DEAD_SHORT) "Fault Path: " else "Loads on Branch: ") +
+          event.culpritComponents.joinToString(if (event.reason == FuseTripReason.DEAD_SHORT) " -> " else ", "),
+        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+        color = SparkAmberGlow,
+      )
+    }
+    Row(
+      modifier = Modifier.fillMaxWidth(),
+      horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+      Text(
+        text = "Rating: ${event.ratingAmps}A (Trips > ${"%.1f".format(event.thresholdAmps)}A)",
+        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+        color = TextSecondary,
+      )
+      Text(
+        text = "t = ${"%.1f".format(event.timestampSec)}s",
+        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+        color = TextSecondary,
+      )
     }
   }
 }

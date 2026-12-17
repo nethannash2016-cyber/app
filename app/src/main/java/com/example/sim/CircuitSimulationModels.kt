@@ -97,6 +97,26 @@ data class ComponentRuntimeState(
   val faultMessage: String? = null,
 )
 
+enum class FuseTripReason(val label: String) {
+  DEAD_SHORT("Dead Short to Ground"),
+  OVERLOAD("Current Overload"),
+}
+
+data class FuseBlownEvent(
+  val id: String,
+  val fuseComponentId: String,
+  val fuseLabel: String,
+  val ratingAmps: Int,
+  val reason: FuseTripReason,
+  val peakAmps: Float,
+  val thresholdAmps: Float,
+  val timestampSec: Float,
+  val causeTitle: String,
+  val causeDetail: String,
+  val culpritComponents: List<String> = emptyList(),
+  val activeBranchWireSummary: List<String> = emptyList(),
+)
+
 data class SimulationSnapshot(
   val simTimeSec: Float = 0f,
   val engineRpm: Float = 0f,
@@ -114,6 +134,7 @@ data class SimulationSnapshot(
   val componentStates: Map<String, ComponentRuntimeState> = emptyMap(),
   val diagnostics: List<DiagnosticMessage> = emptyList(),
   val trippedFuseIds: Set<String> = emptySet(),
+  val fuseTripDetails: Map<String, FuseBlownEvent> = emptyMap(),
   val nextTimerTrackers: Map<String, TimerTrackState> = emptyMap(),
   val waveformSamples: List<Float> = emptyList(),
   val waveformLabel: String = "Select a wire or part to probe",

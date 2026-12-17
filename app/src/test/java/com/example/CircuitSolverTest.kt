@@ -1825,4 +1825,119 @@ class CircuitSolverTest {
     assertEquals(basePts.first().x + 40f, grpPts.first().x, 0.05f)
     assertEquals(basePts.first().y - 20f, grpPts.first().y, 0.05f)
   }
+
+  @Test
+  fun `fuse blown event logs exact root cause for dead short and overload in ViewModel`() {
+    val repo = createFakeRepo()
+    val vm = MotoWireViewModel(repo)
+    vm.addComponent(ComponentType.BATTERY_12V, 40f, 100f)
+    vm.addComponent(ComponentType.MAIN_FUSE, 220f, 100f)
+    vm.addComponent(ComponentType.TOGGLE_SWITCH, 380f, 100f)
+    vm.addComponent(ComponentType.GROUND_BUS, 220f, 260f)
+
+    val bat = vm.activeDocument.value.components.first { it.type == ComponentType.BATTERY_12V }
+    val fuse = vm.activeDocument.value.components.first { it.type == ComponentType.MAIN_FUSE }
+    val sw = vm.activeDocument.value.components.first { it.type == ComponentType.TOGGLE_SWITCH }
+    val gnd = vm.activeDocument.value.components.first { it.type == ComponentType.GROUND_BUS }
+
+    // Wire Battery -> Fuse -> Toggle Switch -> Ground (dead short when closed!)
+    vm.addWire(bat.id, "NEG", gnd.id, "GND")
+    vm.addWire(bat.id, "POS", fuse.id, "IN")
+    vm.addWire(fuse.id, "OUT", sw.id, "IN")
+    vm.addWire(sw.id, "OUT", gnd.id, "GND")
+
+    vm.onVsyncFrame(0.016f, 60f)
+    assertTrue("No fuse trip while toggle switch is open", vm.fuseBlownLog.value.isEmpty())
+
+    // Close switch -> triggers Dead Short and logs exact fault path
+    vm.toggleComponentAction(sw.id)
+    vm.onVsyncFrame(0.016f, 60f)
+
+    assertTrue(vm.activeDocument.value.components.first { it.id == fuse.id }.fuseBlown)
+    assertEquals(1, vm.fuseBlownLog.value.size)
+    val shortEvent = vm.fuseBlownLog.value.first()
+    assertEquals(com.example.sim.FuseTripReason.DEAD_SHORT, shortEvent.reason)
+    assertTrue(shortEvent.causeTitle.contains("Dead Short"))
+    assertTrue(shortEvent.causeDetail.contains("Ground"))
+
+    // Replace fuse, remove short wire, test amp overload on a 5A fuse feeding high-wattage Headlights
+    vm.deleteSelected() // nothing selected, remove last wire via loadHarness/new test branch
+    vm.clearFuseBlownLog()
+    assertTrue(vm.fuseBlownLog.value.isEmpty())
+
+    val vm2 = MotoWireViewModel(repo)
+    vm2.addComponent(ComponentType.BATTERY_12V, 40f, 100f)
+    vm2.addComponent(ComponentType.MAIN_FUSE, 220f, 100f)
+    vm2.addComponent(ComponentType.HEADLIGHT, 420f, 100f)
+    vm2.addComponent(ComponentType.HEADLIGHT, 420f, 240f)
+    vm2.addComponent(ComponentType.GROUND_BUS, 220f, 340f)
+
+    val b2 = vm2.activeDocument.value.components.first { it.type == ComponentType.BATTERY_12V }
+    val f2 = vm2.activeDocument.value.components.first { it.type == ComponentType.MAIN_FUSE }
+    val hls = vm2.activeDocument.value.components.filter { it.type == ComponentType.HEADLIGHT }
+    val g2 = vm2.activeDocument.value.components.first { it.type == ComponentType.GROUND_BUS }
+
+    vm2.setFuseRating(f2.id, 5)
+    vm2.setComponentCustomMarking(hls[0].id, "Spot Lamp A")
+    vm2.setLightWattage(hls[0].id, 60)
+    vm2.setLightWattage(hls[1].id, 60)
+    vm2.addWire(b2.id, "NEG", g2.id, "GND")
+    vm2.addWire(b2.id, "POS", f2.id, "IN")
+    vm2.addWire(f2.id, "OUT", hls[0].id, "HI")
+    vm2.addWire(f2.id, "OUT", hls[1].id, "HI")
+    vm2.addWire(hls[0].id, "GND", g2.id, "GND")
+    vm2.addWire(hls[1].id, "GND", g2.id, "GND")
+
+    vm2.onVsyncFrame(0.016f, 60f)
+    assertTrue(vm2.activeDocument.value.components.first { it.id == f2.id }.fuseBlown)
+    val overloadEvent = vm2.fuseBlownLog.value.firstOrNull()
+    assertTrue(overloadEvent != null)
+    assertEquals(com.example.sim.FuseTripReason.OVERLOAD, overloadEvent!!.reason)
+    assertTrue(overloadEvent.peakAmps > 6.25f)
+    assertTrue(overloadEvent.culpritComponents.any { it.contains("Spot Lamp A") })
+  }
+
+  @Test
+  fun `resolveDocumentWirePolylines separates parallel vertical and post-obstacle wires without overlapping`() {
+    // Two Junction Nodes aligned vertically -> vertical wires along same X axis must fan out cleanly
+    val top = PlacedComponent("vt", ComponentType.JUNCTION_NODE, x = 200f, y = 40f)
+    val bot = PlacedComponent("vb", ComponentType.JUNCTION_NODE, x = 200f, y = 340f)
+    val vW1 = WireConnection("vw1", "vt", "D", "vb", "B")
+    val vW2 = WireConnection("vw2", "vt", "D", "vb", "B")
+    val vW3 = WireConnection("vw3", "vt", "D", "vb", "B")
+    val vMap = listOf(top, bot).associateBy { it.id }
+
+    val vResolved = resolveDocumentWirePolylines(listOf(vW1, vW2, vW3), vMap)
+    val vp1 = vResolved.getValue("vw1")
+    val vp2 = vResolved.getValue("vw2")
+    val vp3 = vResolved.getValue("vw3")
+
+    // Collect every interior segment (>= 20dp) across all 3 vertical wires and ensure no two wires overlap > 5dp
+    data class OrthoSpan(val wireId: String, val isH: Boolean, val perp: Float, val minA: Float, val maxA: Float)
+    val spans = listOf("vw1" to vp1, "vw2" to vp2, "vw3" to vp3).flatMap { (id, pts) ->
+      (0 until pts.size - 1).mapNotNull { i ->
+        val a = pts[i]
+        val b = pts[i + 1]
+        val isH = kotlin.math.abs(a.y - b.y) <= 0.5f
+        val perp = if (isH) (a.y + b.y) * 0.5f else (a.x + b.x) * 0.5f
+        val minA = kotlin.math.min(if (isH) a.x else a.y, if (isH) b.x else b.y)
+        val maxA = kotlin.math.max(if (isH) a.x else a.y, if (isH) b.x else b.y)
+        if (maxA - minA >= 20f) OrthoSpan(id, isH, perp, minA, maxA) else null
+      }
+    }
+    for (i in spans.indices) {
+      for (j in i + 1 until spans.size) {
+        val s1 = spans[i]
+        val s2 = spans[j]
+        if (s1.wireId == s2.wireId || s1.isH != s2.isH) continue
+        if (kotlin.math.abs(s1.perp - s2.perp) < 5.0f) {
+          val overlap = kotlin.math.min(s1.maxA, s2.maxA) - kotlin.math.max(s1.minA, s2.minA)
+          assertTrue(
+            "Parallel vertical/horizontal spans ${s1.wireId} and ${s2.wireId} overlapped by $overlap dp",
+            overlap < 5.0f,
+          )
+        }
+      }
+    }
+  }
 }

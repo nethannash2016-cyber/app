@@ -115,6 +115,7 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
   val engineRunning by viewModel.engineRunning.collectAsStateWithLifecycle()
   val savedHarnesses by viewModel.savedHarnesses.collectAsStateWithLifecycle()
   val banner by viewModel.statusBanner.collectAsStateWithLifecycle()
+  val fuseBlownLog by viewModel.fuseBlownLog.collectAsStateWithLifecycle()
   val displayRefreshHz by viewModel.displayRefreshHz.collectAsStateWithLifecycle()
 
   val context = LocalContext.current
@@ -267,6 +268,7 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
       OscilloscopeAndControlsDock(
         document = doc,
         snapshot = snapshot,
+        fuseBlownLog = fuseBlownLog,
         animTimeProvider = animTimeProvider,
         displayRefreshHz = displayRefreshHz,
         selectedComponentId = selectedCompId,
@@ -523,6 +525,8 @@ fun MotoWireApp(viewModel: MotoWireViewModel) {
   if (showAnalysis) {
     WiringAnalysisSheet(
       snapshot = snapshot,
+      fuseBlownLog = fuseBlownLog,
+      onClearFuseLog = viewModel::clearFuseBlownLog,
       onDismiss = { showAnalysis = false },
       onChangeWireGauge = viewModel::setWireGauge,
       onInspectWire = { wireId ->

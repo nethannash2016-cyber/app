@@ -27,6 +27,7 @@ import com.example.model.WireGauge
 import com.example.model.WirePoint
 import com.example.model.resolveDocumentWirePolylines
 import com.example.model.simplifyOrthogonalPoints
+import com.example.sim.FuseBlownEvent
 import com.example.sim.MotorcycleCircuitSolver
 import com.example.sim.SimulationSnapshot
 import com.example.sim.TimerTrackState
@@ -104,6 +105,9 @@ class MotoWireViewModel(
 
   private val _statusBanner = MutableStateFlow<String?>(null)
   val statusBanner: StateFlow<String?> = _statusBanner.asStateFlow()
+
+  private val _fuseBlownLog = MutableStateFlow<List<FuseBlownEvent>>(emptyList())
+  val fuseBlownLog: StateFlow<List<FuseBlownEvent>> = _fuseBlownLog.asStateFlow()
 
   val savedHarnesses: StateFlow<List<HarnessDocument>> = repository.savedHarnesses.stateIn(
     scope = viewModelScope,
@@ -253,7 +257,15 @@ class MotoWireViewModel(
             }
           )
         }
-        _statusBanner.value = "Fuse blew due to overload or short circuit!"
+        val newEvents = solve.trippedFuseIds.mapNotNull { id -> solve.fuseTripDetails[id] }
+        if (newEvents.isNotEmpty()) {
+          _fuseBlownLog.update { existing ->
+            (newEvents + existing).take(25)
+          }
+          _statusBanner.value = newEvents.first().causeTitle
+        } else {
+          _statusBanner.value = "Fuse blew due to overload or short circuit!"
+        }
       }
 
       if (inputsChanged || shouldEmitSnapshot(_simSnapshot.value, solve)) {
@@ -1325,6 +1337,7 @@ class MotoWireViewModel(
     _selectedComponentId.value = null
     _selectedWireId.value = null
     _groupSelectionIds.value = emptySet()
+    _fuseBlownLog.value = emptyList()
     timerTrackers = emptyMap()
     currentRpm = 0f
     kickRemainingSec = 0f
@@ -1338,6 +1351,7 @@ class MotoWireViewModel(
     _selectedComponentId.value = null
     _selectedWireId.value = null
     _groupSelectionIds.value = emptySet()
+    _fuseBlownLog.value = emptyList()
     timerTrackers = emptyMap()
     currentRpm = 0f
     kickRemainingSec = 0f
@@ -1473,6 +1487,10 @@ class MotoWireViewModel(
       repository.deleteHarness(id)
       _statusBanner.value = "Deleted saved harness"
     }
+  }
+
+  fun clearFuseBlownLog() {
+    _fuseBlownLog.value = emptyList()
   }
 
   fun notifyBanner(message: String) {

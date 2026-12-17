@@ -1331,7 +1331,7 @@ object MotorcycleCircuitSolver {
     }
 
     // Check Fuse Tripping using isolated per-fuse series BFS so parallel high-current cables (e.g. Starter Motor) don't trip Main Fuse
-    fun evaluateFuseBranch(fuse: PlacedComponent): Pair<Float, Boolean> {
+    fun evaluateFuseBranch(fuse: PlacedComponent): Pair<Float, FuseBlownEvent?> {
       val adj = HashMap<String, MutableList<String>>()
       fun link(a: String, b: String) {
         adj.getOrPut(a) { ArrayList() }.add(b)
@@ -1429,26 +1429,31 @@ object MotorcycleCircuitSolver {
         }
       }
 
-      fun reachable(start: String): HashSet<String> {
+      fun reachableWithParents(start: String): Pair<HashSet<String>, HashMap<String, String>> {
         val vis = HashSet<String>()
+        val parent = HashMap<String, String>()
         val q = ArrayDeque<String>()
         vis.add(start)
         q.addLast(start)
         while (q.isNotEmpty()) {
           val cur = q.removeFirst()
           adj[cur]?.forEach { nxt ->
-            if (vis.add(nxt)) q.addLast(nxt)
+            if (vis.add(nxt)) {
+              parent[nxt] = cur
+              q.addLast(nxt)
+            }
           }
         }
-        return vis
+        return vis to parent
       }
 
-      val inSet = reachable(pinKey(fuse.id, "IN"))
+      val inStart = pinKey(fuse.id, "IN")
       val outStart = pinKey(fuse.id, "OUT")
+      val (inSet, inParents) = reachableWithParents(inStart)
       if (inSet.contains(outStart)) {
-        return 0f to false
+        return 0f to null
       }
-      val outSet = reachable(outStart)
+      val (outSet, outParents) = reachableWithParents(outStart)
 
       fun hasDcSource(pins: Set<String>): Boolean = components.any { other ->
         when (other.type) {
@@ -1466,41 +1471,144 @@ object MotorcycleCircuitSolver {
       val outHasGnd = gndPins.any { it in outSet }
 
       val deadShortThrough = (inHasSrc && outHasGnd) || (outHasSrc && inHasGnd)
+      val outHasReg = components.any { it.type == ComponentType.REGULATOR_RECTIFIER && outSet.contains(pinKey(it.id, "DC_OUT")) }
+      val inHasReg = components.any { it.type == ComponentType.REGULATOR_RECTIFIER && inSet.contains(pinKey(it.id, "DC_OUT")) }
+      val outLoads = outSet.sumOf { (pinLoadAmps[it] ?: 0f).toDouble() }.toFloat()
+      val inLoads = inSet.sumOf { (pinLoadAmps[it] ?: 0f).toDouble() }.toFloat()
+      val chargingContribution = when {
+        inHasSrc && outHasSrc && (inHasReg xor outHasReg) -> netChargingAmps.coerceAtLeast(0f)
+        else -> 0f
+      }
+      val loadSidePins = when {
+        inHasSrc && !outHasSrc -> outSet
+        outHasSrc && !inHasSrc -> inSet
+        inHasSrc && outHasSrc && outHasReg && !inHasReg -> inSet
+        else -> outSet
+      }
       val throughAmps = when {
-        inHasSrc && !outHasSrc -> outSet.sumOf { (pinLoadAmps[it] ?: 0f).toDouble() }.toFloat()
-        outHasSrc && !inHasSrc -> inSet.sumOf { (pinLoadAmps[it] ?: 0f).toDouble() }.toFloat()
-        inHasSrc && outHasSrc -> {
-          val outHasReg = components.any { it.type == ComponentType.REGULATOR_RECTIFIER && outSet.contains(pinKey(it.id, "DC_OUT")) }
-          val inHasReg = components.any { it.type == ComponentType.REGULATOR_RECTIFIER && inSet.contains(pinKey(it.id, "DC_OUT")) }
-          val outLoads = outSet.sumOf { (pinLoadAmps[it] ?: 0f).toDouble() }.toFloat()
-          val inLoads = inSet.sumOf { (pinLoadAmps[it] ?: 0f).toDouble() }.toFloat()
-          when {
-            inHasReg && !outHasReg -> outLoads + netChargingAmps.coerceAtLeast(0f)
-            outHasReg && !inHasReg -> inLoads + netChargingAmps.coerceAtLeast(0f)
-            else -> outLoads
-          }
+        inHasSrc && !outHasSrc -> outLoads
+        outHasSrc && !inHasSrc -> inLoads
+        inHasSrc && outHasSrc -> when {
+          inHasReg && !outHasReg -> outLoads + chargingContribution
+          outHasReg && !inHasReg -> inLoads + chargingContribution
+          else -> outLoads
         }
         else -> 0f
       }
-      return throughAmps to deadShortThrough
+
+      val thresholdAmps = fuse.fuseRatingAmps * 1.25f
+      if (!deadShortThrough && throughAmps <= thresholdAmps) return throughAmps to null
+
+      // Build human-readable diagnostic cause for why the fuse blew
+      val fuseName = fuse.customMarking.ifBlank { "${fuse.fuseRatingAmps}A Fuse" }
+      val loadByComp = LinkedHashMap<String, Float>()
+      for (pk in loadSidePins) {
+        val amp = pinLoadAmps[pk] ?: 0f
+        if (amp <= 0.01f) continue
+        val cid = pk.substringBefore(':')
+        if (cid == fuse.id) continue
+        val comp = compById[cid] ?: continue
+        val compName = comp.customMarking.ifBlank { comp.type.displayName }
+        loadByComp[compName] = (loadByComp[compName] ?: 0f) + amp
+      }
+      if (chargingContribution > 0.1f) {
+        loadByComp["Regulator Charge"] = (loadByComp["Regulator Charge"] ?: 0f) + chargingContribution
+      }
+      val sortedLoads = loadByComp.entries
+        .sortedByDescending { it.value }
+        .map { "${it.key} (${"%.1f".format(it.value)}A)" }
+
+      val branchWires = wires.filter { w ->
+        val fk = pinKey(w.fromComponentId, w.fromPinId)
+        val tk = pinKey(w.toComponentId, w.toPinId)
+        fk in loadSidePins || tk in loadSidePins
+      }.take(4).map { w ->
+        val fcName = compById[w.fromComponentId]?.let { it.customMarking.ifBlank { it.type.displayName } } ?: w.fromComponentId
+        val tcName = compById[w.toComponentId]?.let { it.customMarking.ifBlank { it.type.displayName } } ?: w.toComponentId
+        "$fcName:${w.fromPinId} -> $tcName:${w.toPinId} (${w.wireColor.shortCode})"
+      }
+
+      val event = if (deadShortThrough) {
+        val shortSet = if (outHasGnd && inHasSrc) outSet else inSet
+        val shortParents = if (outHasGnd && inHasSrc) outParents else inParents
+        val startKey = if (outHasGnd && inHasSrc) outStart else inStart
+        val targetGnd = gndPins.firstOrNull { it in shortSet }
+        val pathNodes = ArrayList<String>()
+        if (targetGnd != null) {
+          var cur: String? = targetGnd
+          var guard = 0
+          while (cur != null && guard < 24) {
+            guard++
+            val cid = cur.substringBefore(':')
+            val pid = cur.substringAfter(':', "")
+            val cLabel = compById[cid]?.let { it.customMarking.ifBlank { it.type.displayName } } ?: cid
+            pathNodes.add("$cLabel:$pid")
+            if (cur == startKey) break
+            cur = shortParents[cur]
+          }
+          pathNodes.reverse()
+        }
+        val pathText = if (pathNodes.isNotEmpty()) {
+          pathNodes.joinToString(" -> ")
+        } else {
+          "$fuseName shorted directly to Chassis Ground"
+        }
+        FuseBlownEvent(
+          id = "fuse_${fuse.id}_${(simTimeSec * 100f).toInt()}",
+          fuseComponentId = fuse.id,
+          fuseLabel = fuseName,
+          ratingAmps = fuse.fuseRatingAmps,
+          reason = FuseTripReason.DEAD_SHORT,
+          peakAmps = maxOf(throughAmps, 120f),
+          thresholdAmps = thresholdAmps,
+          timestampSec = simTimeSec,
+          causeTitle = "$fuseName blew: Dead Short to Ground",
+          causeDetail = "Zero-resistance +12V-to-Ground fault path: $pathText. Disconnect or add a proper load before replacing fuse.",
+          culpritComponents = if (pathNodes.isNotEmpty()) pathNodes else listOf("Chassis Ground"),
+          activeBranchWireSummary = branchWires,
+        )
+      } else {
+        val topText = if (sortedLoads.isNotEmpty()) {
+          sortedLoads.take(4).joinToString(", ")
+        } else {
+          "Downstream branch loads"
+        }
+        FuseBlownEvent(
+          id = "fuse_${fuse.id}_${(simTimeSec * 100f).toInt()}",
+          fuseComponentId = fuse.id,
+          fuseLabel = fuseName,
+          ratingAmps = fuse.fuseRatingAmps,
+          reason = FuseTripReason.OVERLOAD,
+          peakAmps = throughAmps,
+          thresholdAmps = thresholdAmps,
+          timestampSec = simTimeSec,
+          causeTitle = "$fuseName blew: ${"%.1f".format(throughAmps)}A Overload (> ${"%.1f".format(thresholdAmps)}A trip)",
+          causeDetail = "Branch draw (${"%.1f".format(throughAmps)}A) exceeded ${fuse.fuseRatingAmps}A fuse trip threshold (${"%.1f".format(thresholdAmps)}A). Top loads: $topText.",
+          culpritComponents = sortedLoads.take(5),
+          activeBranchWireSummary = branchWires,
+        )
+      }
+      return throughAmps to event
     }
 
     val trippedFuseIds = HashSet<String>()
     val fuseThroughAmps = HashMap<String, Float>()
+    val fuseTripDetails = HashMap<String, FuseBlownEvent>()
     for (c in components) {
       if (c.type == ComponentType.MAIN_FUSE) {
         if (c.fuseBlown) {
           fuseThroughAmps[c.id] = 0f
         } else {
-          val (ampsThroughFuse, isDeadShort) = evaluateFuseBranch(c)
+          val (ampsThroughFuse, tripEvent) = evaluateFuseBranch(c)
           fuseThroughAmps[c.id] = ampsThroughFuse
-          if (isDeadShort || ampsThroughFuse > c.fuseRatingAmps * 1.25f) {
+          if (tripEvent != null) {
             trippedFuseIds.add(c.id)
+            fuseTripDetails[c.id] = tripEvent
             diagnostics.add(
               DiagnosticMessage(
                 DiagnosticSeverity.FAULT,
-                "${c.fuseRatingAmps}A Fuse Blown",
-                "${c.label} tripped (${if (isDeadShort) "Dead Short" else "${"%.1f".format(ampsThroughFuse)}A overload"})."
+                tripEvent.causeTitle,
+                tripEvent.causeDetail,
               )
             )
           }
@@ -2968,7 +3076,7 @@ object MotorcycleCircuitSolver {
         else -> 0f
       }
 
-      val isEnergized = ps.signalKind != SignalKind.NONE && (!isGroundWire || branchAmps > 0.01f)
+      val isEnergized = (ps.signalKind != SignalKind.NONE && (!isGroundWire || branchAmps > 0.01f)) || isWireDeadShort
       val ampacityRatio = (branchAmps / w.gauge.maxAmps).coerceAtLeast(0f)
       val estimatedTempC = 28f + (ampacityRatio * ampacityRatio) * 52f
       val voltageDropV = branchAmps * w.gauge.ohmsPerMeter * 1.2f
@@ -3204,6 +3312,7 @@ object MotorcycleCircuitSolver {
       componentStates = compRuntime,
       diagnostics = diagnostics,
       trippedFuseIds = trippedFuseIds,
+      fuseTripDetails = fuseTripDetails,
       nextTimerTrackers = nextTimerTrackers,
       waveformSamples = samples,
       waveformLabel = waveLabel,

@@ -916,8 +916,8 @@ private fun hasCollinearOverlap(
   alongA: Float,
   alongB: Float,
   placed: List<PlacedOrthoSegment>,
-  tol: Float = 5.5f,
-  minOverlap: Float = 8f,
+  tol: Float = 6.0f,
+  minOverlap: Float = 4f,
   trimStart: Float = 0f,
   trimEnd: Float = 0f,
 ): Boolean {
@@ -941,6 +941,8 @@ private val ORTHO_LANE_DELTAS = floatArrayOf(
   10f, -10f, 20f, -20f, 30f, -30f, 40f, -40f,
   50f, -50f, 60f, -60f, 70f, -70f, 80f, -80f,
   90f, -90f, 100f, -100f, 110f, -110f, 120f, -120f,
+  130f, -130f, 140f, -140f, 150f, -150f, 160f, -160f,
+  180f, -180f, 200f, -200f,
 )
 
 private fun separateWireAgainstPlaced(
@@ -952,7 +954,7 @@ private fun separateWireAgainstPlaced(
   val pts = rawPts.toMutableList()
   var segIdx = 0
   var guard = 0
-  val maxSteps = rawPts.size * 4 + 24
+  val maxSteps = rawPts.size * 5 + 32
   while (segIdx < pts.size - 1 && guard < maxSteps) {
     guard++
     val a = pts[segIdx]
@@ -970,8 +972,9 @@ private fun separateWireAgainstPlaced(
     val touchesStartPin = segIdx == 0
     val touchesEndPin = segIdx == pts.size - 2
 
-    val trimS = if (touchesStartPin) kotlin.math.min(14f, segLen * 0.25f) else 0f
-    val trimE = if (touchesEndPin) kotlin.math.min(14f, segLen * 0.25f) else 0f
+    // Allow pins themselves to share exact pin coordinates (~7dp exit zone), but detect any overlap right outside the pin
+    val trimS = if (touchesStartPin) kotlin.math.min(7f, segLen * 0.22f) else 0f
+    val trimE = if (touchesEndPin) kotlin.math.min(7f, segLen * 0.22f) else 0f
 
     if (!hasCollinearOverlap(isH, perp, alongA, alongB, placed, trimStart = trimS, trimEnd = trimE)) {
       segIdx++
@@ -979,25 +982,31 @@ private fun separateWireAgainstPlaced(
     }
 
     if (!touchesStartPin && !touchesEndPin) {
-      // Interior segment: shift perpendicular along neighboring vertical/horizontal legs without hitting parts
+      // Interior segment: shift perpendicular along neighboring vertical/horizontal legs without hitting parts or placed wires
       val prev = pts[segIdx - 1]
       val next = pts[segIdx + 2]
       val prevAlong = if (isH) prev.y else prev.x
       val nextAlong = if (isH) next.y else next.x
+      val leg1Perp = if (isH) a.x else a.y
+      val leg2Perp = if (isH) b.x else b.y
       var chosenDelta: Float? = null
-      // Pass 1: avoid overlap, avoid parts, AND keep neighbor stubs >= 10dp where possible
+      // Pass 1: avoid overlap on shifted lane AND avoid overlap on the two neighbor legs, keep >= 8dp stubs, avoid parts
       for (d in ORTHO_LANE_DELTAS) {
         val candPerp = perp + d
         if (!hasCollinearOverlap(isH, candPerp, alongA, alongB, placed) &&
+          !hasCollinearOverlap(!isH, leg1Perp, prevAlong, candPerp, placed) &&
+          !hasCollinearOverlap(!isH, leg2Perp, candPerp, nextAlong, placed) &&
           !segmentHitsAnyBox(isH, candPerp, alongA, alongB, obstacles) &&
-          kotlin.math.abs(candPerp - prevAlong) >= 10f &&
-          kotlin.math.abs(candPerp - nextAlong) >= 10f
+          !segmentHitsAnyBox(!isH, leg1Perp, prevAlong, candPerp, obstacles) &&
+          !segmentHitsAnyBox(!isH, leg2Perp, candPerp, nextAlong, obstacles) &&
+          kotlin.math.abs(candPerp - prevAlong) >= 8f &&
+          kotlin.math.abs(candPerp - nextAlong) >= 8f
         ) {
           chosenDelta = d
           break
         }
       }
-      // Pass 2: avoid overlap and avoid parts even near neighbor coordinate
+      // Pass 2: avoid overlap on shifted lane & avoid parts even if near neighbor coord or crossing tight leg
       if (chosenDelta == null) {
         for (d in ORTHO_LANE_DELTAS) {
           val candPerp = perp + d
@@ -1029,23 +1038,51 @@ private fun separateWireAgainstPlaced(
         }
       }
       segIdx++
-    } else if (segLen >= 28f) {
+    } else if (segLen >= 16f) {
       val dir = if (alongB >= alongA) 1f else -1f
       var chosenDelta: Float? = null
-      var chosenStub = 12f
+      var chosenStub = 9f
+      // Pass 1: find lane where BOTH the main parallel span AND the perpendicular jog leg(s) are free of overlaps & parts
       for (d in ORTHO_LANE_DELTAS) {
         val tier = (kotlin.math.abs(d) / 10f - 1f).coerceAtLeast(0f)
-        val stub = (12f + tier * 7f).coerceAtMost(segLen * 0.30f)
+        val stub = (8f + tier * 5f).coerceIn(6f, segLen * 0.34f)
         val testA = if (touchesStartPin) alongA + dir * stub else alongA
         val testB = if (touchesEndPin) alongB - dir * stub else alongB
         val candPerp = perp + d
-        if (kotlin.math.abs(testB - testA) >= 8f &&
+        if (kotlin.math.abs(testB - testA) < 5f) continue
+        val leg1Free = !touchesStartPin || (
+          !hasCollinearOverlap(!isH, testA, perp, candPerp, placed) &&
+            !segmentHitsAnyBox(!isH, testA, perp, candPerp, obstacles)
+          )
+        val leg2Free = !touchesEndPin || (
+          !hasCollinearOverlap(!isH, testB, candPerp, perp, placed) &&
+            !segmentHitsAnyBox(!isH, testB, candPerp, perp, obstacles)
+          )
+        if (leg1Free && leg2Free &&
           !hasCollinearOverlap(isH, candPerp, testA, testB, placed) &&
           !segmentHitsAnyBox(isH, candPerp, testA, testB, obstacles)
         ) {
           chosenDelta = d
           chosenStub = stub
           break
+        }
+      }
+      // Pass 2: relax obstacle check on leg if cramped, still require no parallel wire overlap
+      if (chosenDelta == null) {
+        for (d in ORTHO_LANE_DELTAS) {
+          val tier = (kotlin.math.abs(d) / 10f - 1f).coerceAtLeast(0f)
+          val stub = (8f + tier * 5f).coerceIn(6f, segLen * 0.34f)
+          val testA = if (touchesStartPin) alongA + dir * stub else alongA
+          val testB = if (touchesEndPin) alongB - dir * stub else alongB
+          val candPerp = perp + d
+          if (kotlin.math.abs(testB - testA) >= 5f &&
+            !hasCollinearOverlap(isH, candPerp, testA, testB, placed) &&
+            !segmentHitsAnyBox(isH, candPerp, testA, testB, obstacles)
+          ) {
+            chosenDelta = d
+            chosenStub = stub
+            break
+          }
         }
       }
       if (chosenDelta != null) {
@@ -1137,8 +1174,9 @@ fun resolveDocumentWirePolylines(
       basePts
     } else {
       val clearPts = avoidComponentObstacles(basePts, obstacles)
-      val deconflicted = separateWireAgainstPlaced(clearPts, placed, obstacles)
-      avoidComponentObstacles(deconflicted, obstacles)
+      val deconflicted1 = separateWireAgainstPlaced(clearPts, placed, obstacles)
+      val clearAfterSep = avoidComponentObstacles(deconflicted1, obstacles)
+      separateWireAgainstPlaced(clearAfterSep, placed, obstacles)
     }
     result[w.id] = finalPts
     for (i in 0 until finalPts.size - 1) {
